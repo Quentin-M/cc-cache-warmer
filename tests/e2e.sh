@@ -38,7 +38,7 @@ case $name in
     esac ;;
   hc) case $1 in
       read) op=read ;;
-      send) op=send text=$3 ;; # paste and Enter in one call
+      send) op=send text=$3; [ -z "${FAKE_HC_HOLD:-}" ] || sleep "$FAKE_HC_HOLD" ;; # paste and Enter in one call; FAKE_HC_HOLD: held on a draft
     esac ;;
   tmux) case $1:$4 in
       display-message:*) echo "${FAKE_TMUX_MODE:-0}"; exit 0 ;;
@@ -88,7 +88,7 @@ setup() {
   unset TERM_PROGRAM TMUX TMUX_PANE HERDR_ENV HERDR_PANE_ID HC_TERMINAL_ID
   export CMUX_SURFACE_ID="SURF-1"
   export CC_CACHE_WARMER_DELAY=$SLEEP
-  unset CC_CACHE_WARMER_PINGS CC_CACHE_WARMER_MIN_TOKENS FAKE_SCREEN_FAIL FAKE_TYPE_ON_READ FAKE_USER_TYPES FAKE_TMUX_MODE FAKE_USER_SPACE FAKE_WRAP
+  unset CC_CACHE_WARMER_PINGS CC_CACHE_WARMER_MIN_TOKENS CC_CACHE_WARMER_HC_HOLD FAKE_SCREEN_FAIL FAKE_TYPE_ON_READ FAKE_USER_TYPES FAKE_TMUX_MODE FAKE_USER_SPACE FAKE_WRAP FAKE_HC_HOLD
   export FAKE_NOTES="$T/notes.json"
   : >"$FAKE_LOG"
   : >"$FAKE_BOX"
@@ -331,6 +331,14 @@ check 42 "hc inside cmux types into hc" eval "[ \"\$(sends)\" -eq 1 ] && ! grep 
 
 setup r43; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7; printf draft >"$FAKE_BOX"; hook Stop; wait_fire
 check 43 "hc terminal with a draft is left alone" eval 'no_sends && has_log "skip: draft in input"'
+
+# Rows 44-45: a held hc send dies with its timer, or is dropped once it holds too long.
+setup r44; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7 FAKE_HC_HOLD=30; hook Stop
+sleep $((FLUSH + SLEEP + SETTLE + 1)); hook UserPromptSubmit "my own prompt"; sleep 2
+check 44 "a prompt during a held hc send cancels it" eval "no_sends && ! has_log warm && ! pgrep -f '$T/bin/hc send' >/dev/null"
+
+setup r45; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7 FAKE_HC_HOLD=30 CC_CACHE_WARMER_HC_HOLD=1; hook Stop; wait_fire; sleep 1
+check 45 "an hc send held past HC_HOLD is dropped" eval "no_sends && has_log 'abort: hc send held' && ! pgrep -f '$T/bin/hc send' >/dev/null"
 
 # Row 31: the log rotates instead of growing forever.
 setup r31; head -c 1100000 /dev/zero | tr '\0' x >"$CLAUDE_PLUGIN_DATA/warmer.log"; unset CMUX_SURFACE_ID; hook Stop

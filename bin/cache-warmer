@@ -12,6 +12,7 @@ WARM_PROMPT='[cache-warmer] Keep-alive ping to hold the prompt cache. Reply with
 LOG="$DATA/warmer.log"
 FLUSH=2
 SETTLE=1
+HC_HOLD=${CC_CACHE_WARMER_HC_HOLD:-5}
 LOG_MAX=1000000
 
 log() { printf '%s %s %s\n' "$(date +%FT%T)" "${SID:-?}" "$*" >>"$LOG"; }
@@ -234,12 +235,12 @@ send() {
   [ "$n" -gt "$PINGS" ] && text=/compact
   printf '%s' "$text" >"$DIR/pending"
   date -u +%FT%TZ >"$DIR/sent_at"
-  # hc pastes and submits in one call and holds it while a person's draft is unfinished,
-  # so there is no typed-but-unsent state to read back. A send from the terminal itself
-  # arrives bare; one from another terminal would be wrapped in <hc from=...>.
+  # hc pastes and submits in one call, so there is no typed-but-unsent state to read back.
+  # A send from the terminal itself arrives bare; one from another terminal would be
+  # wrapped in <hc from=...>.
   if [ "$MUX" = hc ]; then
     session_idle || { rm -f "$DIR/pending" "$DIR/sent_at"; exit 0; }
-    hc send "$PANE" "$text" >/dev/null || { rm -f "$DIR/pending" "$DIR/sent_at"; log "error: send failed"; exit 0; }
+    hc_submit || { rm -f "$DIR/pending" "$DIR/sent_at"; exit 0; }
   else
     type_text "$text" || { log "error: send failed"; exit 0; }
     session_idle || { rm -f "$DIR/pending" "$DIR/sent_at"; exit 0; }
@@ -249,6 +250,25 @@ send() {
   local what="warm $n/$PINGS"
   [ "$text" = /compact ] && what=compact
   log "$what"
+}
+
+# hc send can hold while a person's draft is unfinished. A prompt or SessionEnd that
+# cancels the timer must cancel the held send, and a send held past HC_HOLD seconds is
+# dropped, so the ping never lands in a turn you started meanwhile.
+hc_submit() {
+  hc send "$PANE" "$text" >/dev/null 2>&1 &
+  local sp=$! i
+  trap 'kill "$sp" 2>/dev/null; exit 0' TERM
+  for ((i = 0; i < HC_HOLD * 5; i++)); do
+    kill -0 "$sp" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$sp" 2>/dev/null; then
+    kill "$sp" 2>/dev/null
+    log "abort: hc send held, ping left unsent"
+    return 1
+  fi
+  wait "$sp" || { log "error: send failed"; return 1; }
 }
 
 # Called from send, whose $text it reads.

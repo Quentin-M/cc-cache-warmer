@@ -97,4 +97,6 @@ Each warm prompt ends a turn, so its Stop hook re-arms the next cycle.
 | 40 | a narrow pane splits a word of the ping across lines | a break needs no space, so the box matches | a ping wrapped mid-word never sends | log `warm 1/3` |
 | 41 | herdr-core (hc) terminal | reads with `hc read`, then `hc send` pastes and submits in one call, with no read-back | `skip: no supported terminal` on every Stop | log `warm 1/3` |
 | 42 | hc inside cmux | types into hc | keys land in the cmux surface | no cmux call |
-| 43 | hc terminal, draft in the box | nothing | `hc send` waits on the draft, then submits the ping after your prompt | log `skip: draft in input` |
+| 43 | hc terminal, draft in the box | nothing | the ping is pasted into your draft | log `skip: draft in input` |
+| 44 | hc send held on a draft, then you send a prompt | the prompt kills the timer, whose TERM trap kills the held send | the ping lands in your active turn and resets the count | no send |
+| 45 | hc send held longer than `CC_CACHE_WARMER_HC_HOLD` (5 s) | kills the send, ping dropped | a send left waiting submits into a later turn | log `abort: hc send held` |
