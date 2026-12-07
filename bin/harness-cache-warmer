@@ -26,7 +26,9 @@ Configuration (highest precedence first):
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import math
 import os
@@ -991,6 +993,29 @@ def find_owner_pid(harness: str) -> int:
 
 # ---- Per-session state helpers ----
 
+@contextlib.contextmanager
+def session_lock(sdir: Path):
+    """Exclusive per-session lock serializing hook handlers and timer state updates."""
+    fd = None
+    try:
+        sdir.mkdir(parents=True, exist_ok=True)
+        fd = open(sdir / ".lock", "a+", encoding="utf-8")
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+        yield True
+    except OSError:
+        yield False
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fd.close()
+            except OSError:
+                pass
+
+
 def kill_timers(sdir: Path) -> None:
     try:
         for f in sdir.glob("timer.*"):
@@ -1070,13 +1095,6 @@ def on_stop(harness: str, sid: str, sdir: Path, payload: dict, transcript: str) 
         return
     mux, pane = term
 
-    # Dismiss cmux notification from our own ping, /compact, or handoff turn.
-    since = read_str_file(sdir / "quiet")
-    if since:
-        unlink_quiet(sdir / "quiet")
-        if mux == "cmux":
-            spawn_detached(["quiet", str(sdir), harness, pane, since])
-
     owner_pid = find_owner_pid(harness)
     if harness == "claude" and owner_pid <= 0:
         log_line(harness, sid, "skip: no CLAUDE_PID")
@@ -1087,52 +1105,61 @@ def on_stop(harness: str, sid: str, sdir: Path, payload: dict, transcript: str) 
         return
 
     cwd = _extract_cwd(payload)
+    cfg = load_config(harness, sid)
 
-    # Phase 2 of idle handoff: the handoff turn just finished; verify sentinel & auto-clear.
-    if (sdir / "handoff_pending").exists():
+    with session_lock(sdir):
+        # Dismiss cmux notification from our own ping, /compact, or handoff turn.
+        since = read_str_file(sdir / "quiet")
+        if since:
+            unlink_quiet(sdir / "quiet")
+            if mux == "cmux":
+                spawn_detached(["quiet", str(sdir), harness, pane, since])
+
+        # Phase 2 of idle handoff: the handoff turn just finished; verify sentinel & auto-clear.
+        if (sdir / "handoff_pending").exists():
+            kill_timers(sdir)
+            tpid = spawn_detached(
+                ["clear-handoff", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
+            )
+            try:
+                (sdir / f"timer.{tpid}").touch()
+            except OSError:
+                pass
+            return
+
+        if cfg["disabled"]:
+            return
+        if read_int_file(sdir / "pings", 0) > cfg["pings"]:
+            log_line(harness, sid, "skip: done")
+            return
+
         kill_timers(sdir)
         tpid = spawn_detached(
-            ["clear-handoff", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
+            ["timer", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
         )
         try:
             (sdir / f"timer.{tpid}").touch()
         except OSError:
             pass
-        return
-
-    cfg = load_config(harness, sid)
-    if cfg["disabled"]:
-        return
-    if read_int_file(sdir / "pings", 0) > cfg["pings"]:
-        log_line(harness, sid, "skip: done")
-        return
-
-    kill_timers(sdir)
-    tpid = spawn_detached(
-        ["timer", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
-    )
-    try:
-        (sdir / f"timer.{tpid}").touch()
-    except OSError:
-        pass
 
 
 def on_claude_prompt(sid: str, sdir: Path, payload: dict) -> None:
     prompt = str(payload.get("prompt") or "")
-    pending = read_str_file(sdir / "pending")
-    unlink_quiet(sdir / "pending")
-    unlink_quiet(sdir / "quiet")
-    if pending and prompt == pending:
-        sent_at = sdir / "sent_at"
-        if sent_at.exists():
-            try:
-                sent_at.replace(sdir / "quiet")
-            except OSError:
-                pass
-        return
-    kill_timers(sdir)
-    unlink_quiet(sdir / "handoff_pending")
-    (sdir / "pings").write_text("0", encoding="utf-8")
+    with session_lock(sdir):
+        pending = read_str_file(sdir / "pending")
+        unlink_quiet(sdir / "pending")
+        unlink_quiet(sdir / "quiet")
+        if pending and prompt == pending:
+            sent_at = sdir / "sent_at"
+            if sent_at.exists():
+                try:
+                    sent_at.replace(sdir / "quiet")
+                except OSError:
+                    pass
+            return
+        kill_timers(sdir)
+        unlink_quiet(sdir / "handoff_pending")
+        (sdir / "pings").write_text("0", encoding="utf-8")
 
 
 def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) -> None:
@@ -1143,67 +1170,69 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
     payload_prompt = extract_user_request(
         str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
     )
-    last_seen = read_int_file(sdir / "last_user_step", -1)
-    pending = read_str_file(sdir / "pending")
+    cfg = load_config("agy", sid)
 
-    # Check if this invocation is our own pending prompt BEFORE killing timers so
-    # send_payload() isn't SIGTERM'd between Enter and committing state.
-    is_own_pending = False
-    if pending:
-        if payload_prompt == pending or (step_idx > last_seen and transcript_prompt == pending):
-            is_own_pending = True
-        elif step_idx == last_seen and (not payload_prompt or payload_prompt == transcript_prompt):
-            is_own_pending = True
+    with session_lock(sdir):
+        last_seen = read_int_file(sdir / "last_user_step", -1)
+        pending = read_str_file(sdir / "pending")
 
-    if is_own_pending:
-        unlink_quiet(sdir / "pending")
-        sent_at = sdir / "sent_at"
-        if sent_at.exists():
-            try:
-                sent_at.replace(sdir / "quiet")
-            except OSError:
-                pass
+        # Check if this invocation is our own pending prompt BEFORE killing timers so
+        # deliver_text() isn't SIGTERM'd between Enter and committing state.
+        is_own_pending = False
+        if pending:
+            if payload_prompt == pending or (step_idx > last_seen and transcript_prompt == pending):
+                is_own_pending = True
+            elif step_idx == last_seen and (not payload_prompt or payload_prompt == transcript_prompt):
+                is_own_pending = True
+
+        if is_own_pending:
+            unlink_quiet(sdir / "pending")
+            sent_at = sdir / "sent_at"
+            if sent_at.exists():
+                try:
+                    sent_at.replace(sdir / "quiet")
+                except OSError:
+                    pass
+            if step_idx > last_seen:
+                (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+            if pending in ("/compact", "/clear"):
+                if read_int_file(sdir / "pings", 0) <= cfg["pings"]:
+                    (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
+            return
+
+        # Real user turn: cancel pending timer and any in-flight idle handoff auto-clear.
+        kill_timers(sdir)
+        unlink_quiet(sdir / "handoff_pending")
+
         if step_idx > last_seen:
-            (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
-        if pending in ("/compact", "/clear"):
-            cfg = load_config("agy", sid)
-            if read_int_file(sdir / "pings", 0) <= cfg["pings"]:
-                (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
-        return
+            new_prompt = transcript_prompt
+        elif payload_prompt and payload_prompt != transcript_prompt:
+            new_prompt = payload_prompt
+        else:
+            new_prompt = ""
 
-    # Real user turn: cancel pending timer and any in-flight idle handoff auto-clear.
-    kill_timers(sdir)
-    unlink_quiet(sdir / "handoff_pending")
+        if new_prompt in ("/compact", "/clear"):
+            unlink_quiet(sdir / "pending")
+            unlink_quiet(sdir / "quiet")
+            if step_idx > last_seen:
+                (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+            (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
+            return
 
-    if step_idx > last_seen:
-        new_prompt = transcript_prompt
-    elif payload_prompt and payload_prompt != transcript_prompt:
-        new_prompt = payload_prompt
-    else:
-        new_prompt = ""
-
-    if new_prompt in ("/compact", "/clear"):
-        unlink_quiet(sdir / "pending")
-        unlink_quiet(sdir / "quiet")
-        if step_idx > last_seen:
-            (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
-        cfg = load_config("agy", sid)
-        (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
-        return
-
-    if new_prompt and new_prompt != WARM_PROMPT:
-        unlink_quiet(sdir / "pending")
-        unlink_quiet(sdir / "quiet")
-        if step_idx > last_seen:
-            (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
-        (sdir / "pings").write_text("0", encoding="utf-8")
+        if new_prompt and new_prompt != WARM_PROMPT:
+            unlink_quiet(sdir / "pending")
+            unlink_quiet(sdir / "quiet")
+            if step_idx > last_seen:
+                (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+            (sdir / "pings").write_text("0", encoding="utf-8")
 
 
 def on_session_end(harness: str, sdir: Path, payload: dict) -> None:
     if harness == "agy" and agy_is_subagent(payload):
         return
-    kill_timers(sdir)
-    shutil.rmtree(sdir, ignore_errors=True)
+    with session_lock(sdir):
+        kill_timers(sdir)
+        shutil.rmtree(sdir, ignore_errors=True)
 
 
 # ---- Detached workers ----
@@ -1270,53 +1299,67 @@ def deliver_text(
     owner_start: str,
     text: str,
     next_pings: int | None,
+    handoff_meta: str | None = None,
 ) -> tuple[bool, str]:
     """Type `text`, verify read-back (or single-call hc send), press Enter, and commit state.
 
+    All shared state transitions run under session_lock(sdir) after verifying still_current(sdir),
+    so a cancelled worker can never delete a replacement worker's state or overwrite a prompt reset.
     Returns (sent_ok, sent_at_iso).
     """
-    if not still_current(sdir):
-        return False, ""
+    step_idx = -1
     if harness == "agy" and transcript:
         step_idx, _ = agy_latest_user_step(transcript)
+
+    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with session_lock(sdir):
+        if not still_current(sdir):
+            return False, ""
         if step_idx >= 0:
             (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+        (sdir / "pending").write_text(text, encoding="utf-8")
+        (sdir / "sent_at").write_text(now_iso, encoding="utf-8")
+        if handoff_meta is not None:
+            (sdir / "handoff_pending").write_text(handoff_meta, encoding="utf-8")
+        prev_pings = read_int_file(sdir / "pings", 0)
 
-    (sdir / "pending").write_text(text, encoding="utf-8")
-    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    (sdir / "sent_at").write_text(now_iso, encoding="utf-8")
-
-    prev_pings = read_int_file(sdir / "pings", 0)
+    def _cleanup_owned() -> None:
+        with session_lock(sdir):
+            if not still_current(sdir):
+                return
+            unlink_quiet(sdir / "pending")
+            unlink_quiet(sdir / "sent_at")
+            if handoff_meta is not None:
+                unlink_quiet(sdir / "handoff_pending")
+            unlink_quiet(sdir / f"timer.{os.getpid()}")
 
     if mux == "hc":
         # hc pastes and submits in one call and can hold while a person's draft is unfinished.
         # Keep timer.<pid> alive during hc_submit so a real prompt or SessionEnd can cancel it;
         # our own prompt hook checks `pending` before calling kill_timers, so it will not kill us.
-        # Write pings only after hc_submit succeeds (while still_current) so a cancelled worker
-        # never touches shared state or clobbers a replacement worker or user reset.
-        if not still_current(sdir):
-            return False, now_iso
         status = hc_submit(harness, sid, pane, text)
-        owned = still_current(sdir)
-        unlink_quiet(sdir / f"timer.{os.getpid()}")
-        if status == "ok":
-            if owned and next_pings is not None and sdir.is_dir():
-                (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
-            return True, now_iso
-        if status != "cancelled" and owned:
+        with session_lock(sdir):
+            if not still_current(sdir):
+                return False, now_iso
+            if status == "ok":
+                if next_pings is not None and sdir.is_dir():
+                    (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
+                unlink_quiet(sdir / f"timer.{os.getpid()}")
+                return True, now_iso
             unlink_quiet(sdir / "pending")
             unlink_quiet(sdir / "sent_at")
-        return False, now_iso
+            if handoff_meta is not None:
+                unlink_quiet(sdir / "handoff_pending")
+            unlink_quiet(sdir / f"timer.{os.getpid()}")
+            return False, now_iso
 
     if not type_text(mux, pane, text):
-        unlink_quiet(sdir / "pending")
-        unlink_quiet(sdir / "sent_at")
+        _cleanup_owned()
         log_line(harness, sid, "error: send failed")
         return False, now_iso
 
     if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
-        unlink_quiet(sdir / "pending")
-        unlink_quiet(sdir / "sent_at")
+        _cleanup_owned()
         return False, now_iso
 
     # Enter submits the whole box, so press it only while the box holds our text alone.
@@ -1331,22 +1374,28 @@ def deliver_text(
         time.sleep(0.2)
 
     if not matched:
-        unlink_quiet(sdir / "pending")
-        unlink_quiet(sdir / "sent_at")
+        _cleanup_owned()
         log_line(harness, sid, "abort: input changed, ping left unsent")
         return False, now_iso
 
-    # Commit pings and release timer.<pid> BEFORE pressing Enter so an immediate
+    # Commit pings and release timer.<pid> atomically BEFORE pressing Enter so an immediate
     # PreInvocation / UserPromptSubmit hook cannot SIGTERM us before state is written.
-    if next_pings is not None:
-        (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
-    unlink_quiet(sdir / f"timer.{os.getpid()}")
+    with session_lock(sdir):
+        if not still_current(sdir):
+            return False, now_iso
+        if next_pings is not None:
+            (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
+        unlink_quiet(sdir / f"timer.{os.getpid()}")
 
     if not press_enter(mux, pane):
-        if next_pings is not None:
-            (sdir / "pings").write_text(str(prev_pings), encoding="utf-8")
-        unlink_quiet(sdir / "pending")
-        unlink_quiet(sdir / "sent_at")
+        with session_lock(sdir):
+            if sdir.is_dir() and (next_pings is None or read_int_file(sdir / "pings", -1) == next_pings):
+                if next_pings is not None:
+                    (sdir / "pings").write_text(str(prev_pings), encoding="utf-8")
+                unlink_quiet(sdir / "pending")
+                unlink_quiet(sdir / "sent_at")
+                if handoff_meta is not None:
+                    unlink_quiet(sdir / "handoff_pending")
         log_line(harness, sid, "error: send failed")
         return False, now_iso
 
@@ -1446,25 +1495,22 @@ def run_timer(
 
         n = read_int_file(sdir / "pings", 0) + 1
         is_final = n > cfg["pings"]
-        handoff_marker_content = ""
+        handoff_meta: str | None = None
         if not is_final:
             text = WARM_PROMPT
             what = f"warm {n}/{cfg['pings']}"
         elif cfg["action"] == "handoff":
             text = handoff_prompt()
             what = "handoff"
-            handoff_marker_content = json.dumps({"armed_since": time.time(), "cwd": cwd, "pid": os.getpid()})
-            (sdir / "handoff_pending").write_text(handoff_marker_content, encoding="utf-8")
+            handoff_meta = json.dumps({"armed_since": time.time(), "cwd": cwd, "pid": os.getpid()})
         else:
             text = "/compact"
             what = "compact"
 
         sent, now_iso = deliver_text(
-            harness, sid, sdir, transcript, mux, pane, armed_at, owner_pid, owner_start, text, n
+            harness, sid, sdir, transcript, mux, pane, armed_at, owner_pid, owner_start, text, n, handoff_meta
         )
         if not sent:
-            if what == "handoff" and read_str_file(sdir / "handoff_pending") == handoff_marker_content:
-                unlink_quiet(sdir / "handoff_pending")
             return
 
         if text == "/compact" and mux == "cmux" and (sdir / "pending").exists():
