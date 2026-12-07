@@ -813,19 +813,25 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> bool:
         log_line(harness, sid, "error: send failed")
         return False
 
+    cancelled = False
+
     def _on_term(_signum: int, _frame: Any) -> None:
-        _terminate_proc(proc)
-        raise SystemExit(0)
+        nonlocal cancelled
+        if proc.poll() is None:
+            cancelled = True
+            _terminate_proc(proc)
 
     prev_handler = signal.signal(signal.SIGTERM, _on_term)
     try:
         deadline = time.monotonic() + hc_hold_seconds()
-        while proc.poll() is None:
+        while proc.poll() is None and not cancelled:
             if time.monotonic() >= deadline:
                 _terminate_proc(proc)
                 log_line(harness, sid, "abort: hc send held, ping left unsent")
                 return False
             time.sleep(0.1)
+        if cancelled:
+            return False
         if proc.returncode != 0:
             log_line(harness, sid, "error: send failed")
             return False
@@ -1245,19 +1251,23 @@ def deliver_text(
 
     if mux == "hc":
         # hc pastes and submits in one call and can hold while a person's draft is unfinished.
-        # Keep timer.<pid> alive during hc_submit so a prompt or SessionEnd SIGTERMs us and
-        # our TERM handler kills the held child; drops after HC_HOLD seconds otherwise.
+        # Commit pings before sending so a prompt hook racing right after a successful send
+        # never loses the count, while keeping timer.<pid> alive during hc_submit so a real
+        # user prompt or SessionEnd can SIGTERM us to cancel a held send and roll back state.
         if not still_current(sdir):
-            unlink_quiet(sdir / "pending")
-            unlink_quiet(sdir / "sent_at")
-            return False, now_iso
-        if not hc_submit(harness, sid, pane, text):
             unlink_quiet(sdir / "pending")
             unlink_quiet(sdir / "sent_at")
             return False, now_iso
         if next_pings is not None:
             (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
+        ok = hc_submit(harness, sid, pane, text)
         unlink_quiet(sdir / f"timer.{os.getpid()}")
+        if not ok:
+            if next_pings is not None and sdir.is_dir() and read_int_file(sdir / "pings", -1) == next_pings:
+                (sdir / "pings").write_text(str(prev_pings), encoding="utf-8")
+            unlink_quiet(sdir / "pending")
+            unlink_quiet(sdir / "sent_at")
+            return False, now_iso
         return True, now_iso
 
     if not type_text(mux, pane, text):
