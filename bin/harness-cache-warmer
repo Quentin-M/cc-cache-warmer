@@ -1018,6 +1018,7 @@ def session_lock(sdir: Path):
 
 def kill_timers(sdir: Path) -> None:
     try:
+        unlink_quiet(sdir / "send_owner")
         for f in sdir.glob("timer.*"):
             pid_str = f.name.split(".", 1)[1]
             # Remove the ownership marker BEFORE signaling so a waking/cancelled worker
@@ -1150,6 +1151,7 @@ def on_claude_prompt(sid: str, sdir: Path, payload: dict) -> None:
         unlink_quiet(sdir / "pending")
         unlink_quiet(sdir / "quiet")
         if pending and prompt == pending:
+            unlink_quiet(sdir / "send_owner")
             sent_at = sdir / "sent_at"
             if sent_at.exists():
                 try:
@@ -1159,6 +1161,7 @@ def on_claude_prompt(sid: str, sdir: Path, payload: dict) -> None:
             return
         kill_timers(sdir)
         unlink_quiet(sdir / "handoff_pending")
+        unlink_quiet(sdir / "send_owner")
         (sdir / "pings").write_text("0", encoding="utf-8")
 
 
@@ -1187,6 +1190,7 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
 
         if is_own_pending:
             unlink_quiet(sdir / "pending")
+            unlink_quiet(sdir / "send_owner")
             sent_at = sdir / "sent_at"
             if sent_at.exists():
                 try:
@@ -1203,6 +1207,7 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
         # Real user turn: cancel pending timer and any in-flight idle handoff auto-clear.
         kill_timers(sdir)
         unlink_quiet(sdir / "handoff_pending")
+        unlink_quiet(sdir / "send_owner")
 
         if step_idx > last_seen:
             new_prompt = transcript_prompt
@@ -1312,11 +1317,13 @@ def deliver_text(
         step_idx, _ = agy_latest_user_step(transcript)
 
     now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    owner_id = f"{os.getpid()}:{time.time_ns()}"
     with session_lock(sdir):
         if not still_current(sdir):
             return False, ""
         if step_idx >= 0:
             (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+        (sdir / "send_owner").write_text(owner_id, encoding="utf-8")
         (sdir / "pending").write_text(text, encoding="utf-8")
         (sdir / "sent_at").write_text(now_iso, encoding="utf-8")
         if handoff_meta is not None:
@@ -1325,12 +1332,13 @@ def deliver_text(
 
     def _cleanup_owned() -> None:
         with session_lock(sdir):
-            if not still_current(sdir):
+            if not still_current(sdir) or read_str_file(sdir / "send_owner") != owner_id:
                 return
             unlink_quiet(sdir / "pending")
             unlink_quiet(sdir / "sent_at")
             if handoff_meta is not None:
                 unlink_quiet(sdir / "handoff_pending")
+            unlink_quiet(sdir / "send_owner")
             unlink_quiet(sdir / f"timer.{os.getpid()}")
 
     if mux == "hc":
@@ -1339,17 +1347,19 @@ def deliver_text(
         # our own prompt hook checks `pending` before calling kill_timers, so it will not kill us.
         status = hc_submit(harness, sid, pane, text)
         with session_lock(sdir):
-            if not still_current(sdir):
+            if not still_current(sdir) or read_str_file(sdir / "send_owner") != owner_id:
                 return False, now_iso
             if status == "ok":
                 if next_pings is not None and sdir.is_dir():
                     (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
+                unlink_quiet(sdir / "send_owner")
                 unlink_quiet(sdir / f"timer.{os.getpid()}")
                 return True, now_iso
             unlink_quiet(sdir / "pending")
             unlink_quiet(sdir / "sent_at")
             if handoff_meta is not None:
                 unlink_quiet(sdir / "handoff_pending")
+            unlink_quiet(sdir / "send_owner")
             unlink_quiet(sdir / f"timer.{os.getpid()}")
             return False, now_iso
 
@@ -1381,7 +1391,7 @@ def deliver_text(
     # Commit pings and release timer.<pid> atomically BEFORE pressing Enter so an immediate
     # PreInvocation / UserPromptSubmit hook cannot SIGTERM us before state is written.
     with session_lock(sdir):
-        if not still_current(sdir):
+        if not still_current(sdir) or read_str_file(sdir / "send_owner") != owner_id:
             return False, now_iso
         if next_pings is not None:
             (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
@@ -1389,13 +1399,14 @@ def deliver_text(
 
     if not press_enter(mux, pane):
         with session_lock(sdir):
-            if sdir.is_dir() and (next_pings is None or read_int_file(sdir / "pings", -1) == next_pings):
+            if sdir.is_dir() and read_str_file(sdir / "send_owner") == owner_id:
                 if next_pings is not None:
                     (sdir / "pings").write_text(str(prev_pings), encoding="utf-8")
                 unlink_quiet(sdir / "pending")
                 unlink_quiet(sdir / "sent_at")
                 if handoff_meta is not None:
                     unlink_quiet(sdir / "handoff_pending")
+                unlink_quiet(sdir / "send_owner")
         log_line(harness, sid, "error: send failed")
         return False, now_iso
 
