@@ -1,0 +1,11 @@
+{
+  "name": "harness-cache-warmer",
+  "version": "0.4.0",
+  "description": "Keeps an idle Claude Code or Antigravity (agy) session's prompt cache warm, then compacts or hands off and clears it.",
+  "author": {
+    "name": "Samuel Reed",
+    "url": "https://github.com/STRML"
+  },
+  "homepage": "https://github.com/STRML/harness-cache-warmer",
+  "repository": "https://github.com/STRML/harness-cache-warmer"
+}

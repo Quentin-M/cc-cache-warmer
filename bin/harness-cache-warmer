@@ -1,0 +1,1559 @@
+#!/usr/bin/env python3
+"""Unified idle prompt-cache warmer and compact/handoff manager for Claude Code and Antigravity (agy).
+
+Hook entry points:
+  Claude Code: Stop, UserPromptSubmit, SessionEnd
+  Antigravity: Stop, PreInvocation, SessionEnd
+
+Internal detached subcommands:
+  timer <sdir> <harness> <transcript> <cwd> <mux> <pane> <owner_pid> <owner_start>
+  clear-handoff <sdir> <harness> <transcript> <cwd> <mux> <pane> <owner_pid> <owner_start>
+  quiet <sdir> <harness> <surface> <since_iso>
+
+Configuration (highest precedence first):
+  1. Environment variables: HARNESS_CACHE_WARMER_* (or legacy CC_CACHE_WARMER_* / AGY_AUTO_COMPACT_*)
+  2. Config file: ~/.config/harness-cache-warmer/config.json (or $HARNESS_CACHE_WARMER_CONFIG)
+     Supports top-level keys and per-harness overrides ("claude", "agy"):
+       action: "compact" | "handoff"
+       disabled: bool
+       pings: int
+       min_tokens: int
+       delay: int (seconds; null on claude uses transcript TTL - min(300, TTL/5))
+  3. Built-in defaults:
+       claude: action=compact, pings=3, min_tokens=50000, delay=auto (from transcript TTL)
+       agy:    action=compact, pings=0, min_tokens=200000, delay=1800
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+WARM_PROMPT = "[cache-warmer] Keep-alive ping to hold the prompt cache. Reply with only: ok"
+LOG_MAX_BYTES = 1_000_000
+SENTINEL_TTL_SECONDS = 24 * 3600
+
+RULE_RE = re.compile(r"^─+\s*$")
+PROMPT_PREFIX_RE = re.compile(r"^[>❯](?:[ \t]|$)")
+SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣟⣯⣷⣾⣽⣻⢿⡿]")
+WORKTREE_PATH_RE = re.compile(r"/\.gemini/antigravity[^/]*/worktrees/")
+
+HARNESS_DEFAULTS: dict[str, dict[str, Any]] = {
+    "claude": {
+        "action": "compact",
+        "disabled": False,
+        "pings": 3,
+        "min_tokens": 50_000,
+        "delay": None,
+    },
+    "agy": {
+        "action": "compact",
+        "disabled": False,
+        "pings": 0,
+        "min_tokens": 200_000,
+        "delay": 1800,
+    },
+}
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def handoff_guide_path() -> Path:
+    return repo_root() / "vendor" / "cc-clear-handoff" / "commands" / "clear-handoff.md"
+
+
+def handoff_prompt() -> str:
+    guide = handoff_guide_path()
+    return (
+        f"[cache-warmer] Idle handoff: follow {guide} to save a curated handoff "
+        "and arm the sentinel, without clearing."
+    )
+
+
+def pending_handoffs_dir() -> Path:
+    return Path.home() / ".claude" / "tmp" / "pending-handoffs"
+
+
+def flush_seconds() -> float:
+    for var in ("HARNESS_CACHE_WARMER_FLUSH", "AGY_AUTO_COMPACT_FLUSH", "CC_CACHE_WARMER_FLUSH"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+    return 2.0
+
+
+def settle_seconds() -> float:
+    for var in ("HARNESS_CACHE_WARMER_SETTLE", "AGY_AUTO_COMPACT_SETTLE", "CC_CACHE_WARMER_SETTLE"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+    return 1.0
+
+
+def config_path() -> Path:
+    raw = os.environ.get("HARNESS_CACHE_WARMER_CONFIG", "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    return Path.home() / ".config" / "harness-cache-warmer" / "config.json"
+
+
+def _read_config_file() -> dict[str, Any]:
+    path = config_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _env_first(*names: str) -> str | None:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None and val.strip() != "":
+            return val.strip()
+    return None
+
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _parse_int(val: Any, default: int | None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def load_config(harness: str, sid: str = "?") -> dict[str, Any]:
+    """Load merged config (env > config[harness] > config top-level > defaults)."""
+    defaults = HARNESS_DEFAULTS.get(harness, HARNESS_DEFAULTS["claude"])
+    raw = _read_config_file()
+    section = raw.get(harness) if isinstance(raw.get(harness), dict) else {}
+
+    def from_file(key: str, default: Any) -> Any:
+        if key in section and section[key] is not None:
+            return section[key]
+        if key in raw and raw[key] is not None:
+            return raw[key]
+        return default
+
+    legacy_prefix = "CC_CACHE_WARMER" if harness == "claude" else "AGY_AUTO_COMPACT"
+
+    # disabled
+    env_disabled = _env_first("HARNESS_CACHE_WARMER_DISABLED", f"{legacy_prefix}_DISABLED")
+    if env_disabled is not None:
+        disabled = _parse_bool(env_disabled, False)
+    else:
+        disabled = _parse_bool(from_file("disabled", defaults["disabled"]), False)
+
+    # action
+    env_action = _env_first("HARNESS_CACHE_WARMER_ACTION", f"{legacy_prefix}_ACTION")
+    raw_action = env_action if env_action is not None else from_file("action", defaults["action"])
+    action = str(raw_action).strip().lower() if raw_action is not None else "compact"
+    if action not in ("compact", "handoff"):
+        log_line(harness, sid, f"warn: unknown action={action!r}, falling back to compact")
+        action = "compact"
+
+    # pings
+    env_pings = _env_first("HARNESS_CACHE_WARMER_PINGS", f"{legacy_prefix}_PINGS")
+    pings = _parse_int(
+        env_pings if env_pings is not None else from_file("pings", defaults["pings"]),
+        defaults["pings"],
+    )
+    if pings is None or pings < 0:
+        pings = defaults["pings"]
+
+    # min_tokens
+    env_min = _env_first("HARNESS_CACHE_WARMER_MIN_TOKENS", f"{legacy_prefix}_MIN_TOKENS")
+    min_tokens = _parse_int(
+        env_min if env_min is not None else from_file("min_tokens", defaults["min_tokens"]),
+        defaults["min_tokens"],
+    )
+    if min_tokens is None or min_tokens < 0:
+        min_tokens = defaults["min_tokens"]
+
+    # delay
+    env_delay = _env_first("HARNESS_CACHE_WARMER_DELAY", f"{legacy_prefix}_DELAY")
+    delay = _parse_int(
+        env_delay if env_delay is not None else from_file("delay", defaults["delay"]),
+        defaults["delay"],
+    )
+    if delay is not None and delay < 0:
+        delay = defaults["delay"]
+
+    return {
+        "disabled": disabled,
+        "action": action,
+        "pings": pings,
+        "min_tokens": min_tokens,
+        "delay": delay,
+    }
+
+
+def data_dir(harness: str) -> Path:
+    explicit = os.environ.get("HARNESS_CACHE_WARMER_DATA", "").strip()
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    if harness == "claude":
+        cc_data = os.environ.get("CLAUDE_PLUGIN_DATA", "").strip()
+        if cc_data:
+            return Path(os.path.expanduser(cc_data))
+        tmp = os.environ.get("TMPDIR", "/tmp")
+        return Path(tmp) / "harness-cache-warmer"
+    agy_data = _env_first("AGY_AUTO_COMPACT_DATA", "PLUGIN_DATA")
+    if agy_data:
+        return Path(os.path.expanduser(agy_data))
+    return Path.home() / ".cache" / "harness-cache-warmer"
+
+
+def log_line(harness: str, sid: str, msg: str) -> None:
+    d = data_dir(harness)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        log_path = d / "warmer.log"
+        if log_path.exists() and log_path.stat().st_size > LOG_MAX_BYTES:
+            log_path.replace(d / "warmer.log.1")
+        ts = dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"{ts} {sid or '?'} {msg}\n")
+    except OSError:
+        pass
+
+
+def respond(harness: str) -> None:
+    if harness == "agy":
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+
+
+# ---- JSONL / Transcript parsing ----
+
+def parse_iso_epoch(ts: str) -> float:
+    if not isinstance(ts, str) or not ts.strip():
+        return 0.0
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return dt.datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def read_jsonl_tail(path: str | Path, max_bytes: int = 512 * 1024, max_lines: int = 400) -> list[dict]:
+    try:
+        p = Path(path)
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if max_bytes > 0 and size > max_bytes:
+                f.seek(size - max_bytes)
+                raw = f.read()
+                _, _, raw = raw.partition(b"\n")
+            else:
+                raw = f.read()
+    except OSError:
+        return []
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if max_lines > 0 and len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    out: list[dict] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def read_jsonl_head(path: str | Path, max_bytes: int = 32 * 1024, max_entries: int = 8) -> list[dict]:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(max_bytes)
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+                if len(out) >= max_entries:
+                    break
+        except Exception:
+            continue
+    return out
+
+
+# ---- Claude Code transcript helpers ----
+
+def claude_last_activity(transcript_path: str) -> float:
+    entries = read_jsonl_tail(transcript_path)
+    for entry in reversed(entries):
+        if entry.get("type") in ("user", "assistant") and entry.get("timestamp"):
+            ep = parse_iso_epoch(str(entry["timestamp"]))
+            if ep > 0:
+                return ep
+    return 0.0
+
+
+def claude_cache_ttl(transcript_path: str) -> int | None:
+    entries = read_jsonl_tail(transcript_path)
+    for entry in reversed(entries):
+        if entry.get("type") == "assistant" and entry.get("isSidechain") is not True:
+            msg = entry.get("message")
+            if not isinstance(msg, dict):
+                continue
+            usage = msg.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            cc = usage.get("cache_creation")
+            if not isinstance(cc, dict):
+                continue
+            if (cc.get("ephemeral_1h_input_tokens") or 0) > 0:
+                return 3600
+            if (cc.get("ephemeral_5m_input_tokens") or 0) > 0:
+                return 300
+    return None
+
+
+def claude_context_tokens(transcript_path: str) -> int:
+    entries = read_jsonl_tail(transcript_path)
+    for entry in reversed(entries):
+        if entry.get("type") == "assistant" and entry.get("isSidechain") is not True:
+            msg = entry.get("message")
+            if not isinstance(msg, dict):
+                continue
+            usage = msg.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            inp = usage.get("input_tokens") or 0
+            cr = usage.get("cache_read_input_tokens") or 0
+            cc = usage.get("cache_creation_input_tokens") or 0
+            return int(inp) + int(cr) + int(cc)
+    return 0
+
+
+# ---- Antigravity (agy) transcript & subagent helpers ----
+
+def agy_resolve_transcript_path(payload: dict) -> str:
+    candidates: list[str] = []
+    for key in ("transcriptPath", "transcript_path"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(os.path.expanduser(val.strip()))
+    for key in ("artifactDirectoryPath", "artifact_directory_path"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            base = os.path.expanduser(val.strip())
+            candidates.append(os.path.join(base, ".system_generated", "logs", "transcript.jsonl"))
+            candidates.append(os.path.join(base, "transcript.jsonl"))
+    conv_id = payload.get("conversationId") or payload.get("conversation_id")
+    if isinstance(conv_id, str) and conv_id.strip():
+        cid = conv_id.strip()
+        home = os.path.expanduser("~")
+        for app_dir in ("antigravity-cli", "antigravity", "antigravity-ide"):
+            candidates.append(
+                os.path.join(home, ".gemini", app_dir, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+            )
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return candidates[0] if candidates else ""
+
+
+def _agy_brain_root_for(payload: dict) -> str | None:
+    for key in ("transcriptPath", "transcript_path", "artifactDirectoryPath", "artifact_directory_path"):
+        val = payload.get(key)
+        if isinstance(val, str) and "/brain/" in val:
+            prefix, _, _ = val.partition("/brain/")
+            root = os.path.join(prefix, "brain")
+            if os.path.isdir(root):
+                return root
+    home = os.path.expanduser("~")
+    for app_dir in ("antigravity-cli", "antigravity", "antigravity-ide"):
+        root = os.path.join(home, ".gemini", app_dir, "brain")
+        if os.path.isdir(root):
+            return root
+    return None
+
+
+def _agy_is_swarm_worker(payload: dict) -> bool:
+    conv = payload.get("conversationId") or payload.get("conversation_id")
+    if not isinstance(conv, str) or not conv.strip():
+        return False
+    cid = conv.strip()
+    brain_root = _agy_brain_root_for(payload)
+    if not brain_root:
+        return False
+    if os.path.isfile(os.path.join(brain_root, cid, ".system_generated", "swarm", "members.json")):
+        return False
+    try:
+        with os.scandir(brain_root) as it:
+            for entry in it:
+                if entry.name == cid or not entry.is_dir(follow_symlinks=False):
+                    continue
+                members_path = os.path.join(entry.path, ".system_generated", "swarm", "members.json")
+                if not os.path.isfile(members_path):
+                    continue
+                try:
+                    with open(members_path, "r", encoding="utf-8", errors="replace") as f:
+                        data = json.load(f)
+                except Exception:
+                    continue
+                members = data.get("members") if isinstance(data, dict) else None
+                if not isinstance(members, dict):
+                    continue
+                for info in members.values():
+                    if isinstance(info, dict) and info.get("conversation_id") == cid:
+                        return str(info.get("role") or "").lower() != "coordinator"
+    except OSError:
+        return False
+    return False
+
+
+def agy_is_subagent(payload: dict) -> bool:
+    parent = payload.get("parentConversationId") or payload.get("parent_conversation_id")
+    if isinstance(parent, str) and parent.strip():
+        return True
+    root = payload.get("rootConversationId") or payload.get("root_conversation_id")
+    conv = payload.get("conversationId") or payload.get("conversation_id")
+    if isinstance(root, str) and root.strip() and isinstance(conv, str) and conv.strip():
+        if root.strip() != conv.strip():
+            return True
+    for p in [payload.get("cwd")] + list(payload.get("workspacePaths") or payload.get("workspace_paths") or []):
+        if isinstance(p, str) and WORKTREE_PATH_RE.search(p):
+            return True
+    tpath = agy_resolve_transcript_path(payload)
+    if tpath and os.path.isfile(tpath):
+        head = read_jsonl_head(tpath)
+        if head:
+            saw_user = False
+            for entry in head:
+                st = str(entry.get("type") or "").upper()
+                src = str(entry.get("source") or "").upper()
+                if st == "USER_INPUT" and src in ("", "USER_EXPLICIT", "USER"):
+                    saw_user = True
+                    break
+                if st == "SYSTEM_MESSAGE" and src == "SYSTEM":
+                    return True
+                if st == "USER_INPUT" and src and src not in ("USER_EXPLICIT", "USER"):
+                    return True
+            if not saw_user:
+                first_type = str(head[0].get("type") or "").upper()
+                if first_type and first_type != "USER_INPUT":
+                    return True
+    return _agy_is_swarm_worker(payload)
+
+
+def agy_is_coordinator_waiting(payload: dict) -> bool:
+    conv = payload.get("conversationId") or payload.get("conversation_id")
+    if not isinstance(conv, str) or not conv.strip():
+        return False
+    cid = conv.strip()
+    brain_root = _agy_brain_root_for(payload)
+    if not brain_root:
+        return False
+    own_members = os.path.join(brain_root, cid, ".system_generated", "swarm", "members.json")
+    if not os.path.isfile(own_members):
+        return False
+    try:
+        with open(own_members, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except Exception:
+        return False
+    members = data.get("members") if isinstance(data, dict) else None
+    if not isinstance(members, dict):
+        return False
+    for info in members.values():
+        if isinstance(info, dict) and info.get("conversation_id") == cid:
+            if (
+                str(info.get("wake_mode") or "").lower().startswith("waiting")
+                or str(info.get("phase") or "").lower() == "waiting"
+            ):
+                return True
+    return False
+
+
+def extract_user_request(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, re.DOTALL)
+    return (m.group(1) if m else text).strip()
+
+
+def agy_latest_user_step(transcript_path: str) -> tuple[int, str]:
+    entries = read_jsonl_tail(transcript_path, max_lines=0)
+    for entry in reversed(entries):
+        st = str(entry.get("type") or "").upper()
+        src = str(entry.get("source") or "").upper()
+        if st == "USER_INPUT" and src in ("", "USER_EXPLICIT", "USER"):
+            idx = entry.get("step_index")
+            try:
+                idx_int = int(idx)
+            except (TypeError, ValueError):
+                idx_int = -1
+            return idx_int, extract_user_request(str(entry.get("content") or ""))
+    return -1, ""
+
+
+def agy_last_activity(transcript_path: str) -> float:
+    entries = read_jsonl_tail(transcript_path, max_lines=0)
+    for entry in reversed(entries):
+        st = str(entry.get("type") or "").upper()
+        src = str(entry.get("source") or "").upper()
+        is_user = st == "USER_INPUT" and src in ("", "USER_EXPLICIT", "USER")
+        is_model = st in ("PLANNER_RESPONSE", "ASSISTANT_MESSAGE", "MODEL_RESPONSE", "CHECKPOINT")
+        if is_user or is_model:
+            ep = parse_iso_epoch(str(entry.get("created_at") or ""))
+            if ep > 0:
+                return ep
+    return 0.0
+
+
+def agy_context_tokens(transcript_path: str) -> int:
+    entries = read_jsonl_tail(transcript_path, max_lines=0)
+    for entry in reversed(entries):
+        st = str(entry.get("type") or "").upper()
+        if st == "CHECKPOINT":
+            return 0
+        if st in ("PLANNER_RESPONSE", "ASSISTANT_MESSAGE", "MODEL_RESPONSE"):
+            inp = entry.get("input_tokens") or 0
+            cr = entry.get("cache_read_tokens") or 0
+            cc = entry.get("cache_creation_tokens") or 0
+            total = int(inp) + int(cr) + int(cc)
+            if total > 0:
+                return total
+    return 0
+
+
+def last_activity_epoch(harness: str, transcript_path: str) -> float:
+    if harness == "agy":
+        return agy_last_activity(transcript_path)
+    return claude_last_activity(transcript_path)
+
+
+def context_tokens(harness: str, transcript_path: str) -> int:
+    if harness == "agy":
+        return agy_context_tokens(transcript_path)
+    return claude_context_tokens(transcript_path)
+
+
+# ---- Handoff sentinel verification ----
+
+def encode_cwd(path: str) -> str:
+    return re.sub(r"[/.]", "-", path).strip("-")
+
+
+def _git_common_dir(path: str) -> str | None:
+    try:
+        r = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except Exception:
+        return None
+    out = r.stdout.strip()
+    return os.path.realpath(out) if r.returncode == 0 and out else None
+
+
+def find_fresh_handoff_sentinel(cwd: str, armed_since: float) -> tuple[Path, str] | None:
+    """Return (sentinel_path, handoff_file_path) if a fresh, valid sentinel is armed for cwd."""
+    pending_dir = pending_handoffs_dir()
+    if not pending_dir.is_dir():
+        return None
+    real_cwd = os.path.realpath(cwd) if cwd else ""
+    if not real_cwd:
+        return None
+
+    exact = pending_dir / f"{encode_cwd(real_cwd)}.path"
+    now = time.time()
+    candidates: list[tuple[float, Path, str]] = []
+    below: list[tuple[float, Path, str]] = []
+
+    try:
+        entries = list(pending_dir.iterdir())
+    except OSError:
+        return None
+
+    for p in entries:
+        if p.suffix != ".path" or not p.is_file():
+            continue
+        try:
+            mtime = p.stat().st_mtime
+            handoff = p.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if now - mtime > SENTINEL_TTL_SECONDS:
+            continue
+        if mtime < armed_since - 1.0:
+            continue
+        if not handoff or not os.path.isfile(handoff):
+            continue
+        try:
+            if not Path(handoff).read_text(encoding="utf-8", errors="replace").strip():
+                continue
+        except OSError:
+            continue
+        if p == exact:
+            candidates.append((mtime, p, handoff))
+        elif os.path.realpath(handoff).startswith(real_cwd.rstrip("/") + "/"):
+            below.append((mtime, p, handoff))
+
+    if below:
+        repo = _git_common_dir(real_cwd)
+        if repo:
+            for mtime, p, handoff in below:
+                if _git_common_dir(os.path.dirname(handoff)) == repo:
+                    candidates.append((mtime, p, handoff))
+
+    if not candidates:
+        return None
+    _, best_sentinel, best_handoff = max(candidates, key=lambda item: item[0])
+    return best_sentinel, best_handoff
+
+
+# ---- Terminal multiplexer helpers ----
+
+def detect_terminal() -> tuple[str, str] | None:
+    """Pick the innermost terminal multiplexer.
+
+    TERM_PROGRAM names tmux or herdr; herdr-core (hc) sets no TERM_PROGRAM, so
+    HC_TERMINAL_ID outranks a leaked CMUX_SURFACE_ID.
+    """
+    term_prog = os.environ.get("TERM_PROGRAM", "")
+    if term_prog == "tmux":
+        pane = os.environ.get("TMUX_PANE", "").strip()
+        return ("tmux", pane) if pane else None
+    if term_prog == "herdr":
+        pane = os.environ.get("HERDR_PANE_ID", "").strip()
+        return ("herdr", pane) if pane else None
+    hc_id = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if hc_id:
+        return ("hc", hc_id)
+    pane = os.environ.get("CMUX_SURFACE_ID", "").strip()
+    return ("cmux", pane) if pane else None
+
+
+def resolve_cmux_bin() -> str:
+    for candidate in (
+        os.environ.get("HARNESS_CACHE_WARMER_CMUX_BIN"),
+        os.environ.get("AGY_AUTO_COMPACT_CMUX_BIN"),
+        os.environ.get("CMUX_BUNDLED_CLI_PATH"),
+        shutil.which("cmux"),
+        os.path.expanduser("~/.local/bin/cmux-workspace-fix"),
+        "/Applications/cmux.app/Contents/Resources/bin/cmux",
+    ):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "cmux"
+
+
+def cmux_cmd(*args: str) -> list[str]:
+    cmd = [resolve_cmux_bin()]
+    sock = os.environ.get("CMUX_SOCKET_PATH", "").strip()
+    if sock and os.path.exists(sock):
+        cmd.extend(["--socket", sock])
+    cmd.extend(args)
+    return cmd
+
+
+def run_mux(cmd: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess | None:
+    env = os.environ.copy()
+    env.setdefault("CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC", "2")
+    try:
+        return subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+    except Exception:
+        return None
+
+
+def read_screen(mux: str, pane: str) -> str | None:
+    if mux == "cmux":
+        r = run_mux(cmux_cmd("read-screen", "--surface", pane, "--lines", "35"))
+        return r.stdout if r and r.returncode == 0 else None
+    if mux == "herdr":
+        r = run_mux(["herdr", "pane", "read", pane, "--source", "detection"])
+        return r.stdout if r and r.returncode == 0 else None
+    if mux == "hc":
+        r = run_mux(["hc", "read", pane])
+        return r.stdout if r and r.returncode == 0 else None
+    if mux == "tmux":
+        chk = run_mux(["tmux", "display-message", "-p", "-t", pane, "#{pane_in_mode}"])
+        if not chk or chk.returncode != 0 or chk.stdout.strip() != "0":
+            return None
+        r = run_mux(["tmux", "capture-pane", "-p", "-t", pane])
+        return r.stdout if r and r.returncode == 0 else None
+    return None
+
+
+def type_text(mux: str, pane: str, text: str) -> bool:
+    if mux == "cmux":
+        r = run_mux(cmux_cmd("send", "--surface", pane, text))
+    elif mux == "herdr":
+        r = run_mux(["herdr", "pane", "send-text", pane, text])
+    elif mux == "tmux":
+        r = run_mux(["tmux", "send-keys", "-t", pane, "-l", text])
+    else:
+        return False
+    return bool(r and r.returncode == 0)
+
+
+def press_enter(mux: str, pane: str) -> bool:
+    if mux == "cmux":
+        r = run_mux(cmux_cmd("send-key", "--surface", pane, "enter"))
+    elif mux == "herdr":
+        r = run_mux(["herdr", "pane", "send-keys", pane, "enter"])
+    elif mux == "tmux":
+        r = run_mux(["tmux", "send-keys", "-t", pane, "Enter"])
+    else:
+        return False
+    return bool(r and r.returncode == 0)
+
+
+def hc_send(pane: str, text: str) -> bool:
+    r = run_mux(["hc", "send", pane, text], timeout=10.0)
+    return bool(r and r.returncode == 0)
+
+
+# ---- Screen / input box parsing ----
+
+def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
+    """Extract input box lines and whether the lines right above show a spinner.
+
+    Walks horizontal-rule pairs from bottom to top and picks the pair whose first
+    line starts with `>` (agy) or `❯` (Claude Code). Returns (None, False) when no
+    input box is visible (e.g. a modal permission dialog).
+    """
+    raw_lines = screen.replace("\u00a0", " ").splitlines()
+    rule_indices = [i for i, ln in enumerate(raw_lines) if RULE_RE.match(ln)]
+    if len(rule_indices) < 2:
+        return None, False
+
+    chosen: tuple[int, int] | None = None
+    for k in range(len(rule_indices) - 2, -1, -1):
+        top, bot = rule_indices[k], rule_indices[k + 1]
+        if bot <= top + 1:
+            continue
+        if PROMPT_PREFIX_RE.match(raw_lines[top + 1]):
+            chosen = (top, bot)
+            break
+
+    if chosen is None:
+        return None, False
+
+    top, bot = chosen
+    box: list[str] = []
+    for idx in range(top + 1, bot):
+        s = raw_lines[idx]
+        if idx == top + 1:
+            s = re.sub(r"^[>❯][ \t]?", "", s)
+        else:
+            s = re.sub(r"^[ \t]+", "", s)
+        s = re.sub(r"[ \t]+$", "", s)
+        box.append(s)
+
+    above = raw_lines[max(0, top - 4) : top]
+    is_busy = any(SPINNER_RE.search(ln) for ln in above)
+    return box, is_busy
+
+
+def input_text_from_box(box: list[str]) -> str:
+    return re.sub(r"\s+", "", "".join(box))
+
+
+def box_holds_exact(box: list[str], want: str) -> bool:
+    """True iff box holds exactly `want`, laid out by terminal wrapping only."""
+    pos = 0
+    for i, s in enumerate(box):
+        if len(s) == 0:
+            return False
+        if i > 0 and pos < len(want) and want[pos] == " ":
+            pos += 1
+        if want[pos : pos + len(s)] != s:
+            return False
+        pos += len(s)
+    return len(box) > 0 and pos == len(want)
+
+
+# ---- Process liveness helpers ----
+
+def process_started(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def find_owner_pid(harness: str) -> int:
+    if harness == "claude":
+        raw = os.environ.get("CLAUDE_PID", "").strip()
+        return int(raw) if raw.isdigit() else 0
+    env_pid = os.environ.get("AGY_PID", "").strip()
+    if env_pid.isdigit():
+        return int(env_pid)
+    cur = os.getppid()
+    fallback = cur
+    for _ in range(8):
+        if cur <= 1:
+            break
+        try:
+            r = subprocess.run(
+                ["ps", "-o", "ppid=,command=", "-p", str(cur)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            line = r.stdout.strip()
+            if not line:
+                break
+            parts = line.split(None, 1)
+            ppid = int(parts[0])
+            cmd = parts[1] if len(parts) > 1 else ""
+            if re.search(r"(^|/)agy(\s|$)", cmd):
+                return cur
+            cur = ppid
+        except Exception:
+            break
+    return fallback
+
+
+# ---- Per-session state helpers ----
+
+def kill_timers(sdir: Path) -> None:
+    try:
+        for f in sdir.glob("timer.*"):
+            pid_str = f.name.split(".", 1)[1]
+            if pid_str.isdigit():
+                try:
+                    os.kill(int(pid_str), signal.SIGTERM)
+                except OSError:
+                    pass
+            unlink_quiet(f)
+    except OSError:
+        pass
+
+
+def read_int_file(path: Path, default: int = 0) -> int:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except Exception:
+        return default
+
+
+def read_str_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def spawn_detached(args: list[str]) -> int:
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    return proc.pid
+
+
+def _extract_cwd(payload: dict) -> str:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return os.path.expanduser(cwd.strip())
+    ws = payload.get("workspacePaths") or payload.get("workspace_paths")
+    if isinstance(ws, list) and ws and isinstance(ws[0], str) and ws[0].strip():
+        return os.path.expanduser(ws[0].strip())
+    return ""
+
+
+# ---- Hook handlers ----
+
+def on_stop(harness: str, sid: str, sdir: Path, payload: dict, transcript: str) -> None:
+    if harness == "agy":
+        if agy_is_subagent(payload):
+            return
+        reason = str(payload.get("terminationReason") or "")
+        if reason in ("USER_CANCELED", "ERROR"):
+            return
+        if payload.get("fullyIdle") is False:
+            return
+        if agy_is_coordinator_waiting(payload):
+            return
+
+    term = detect_terminal()
+    if not term:
+        log_line(harness, sid, "skip: no supported terminal")
+        return
+    mux, pane = term
+
+    # Dismiss cmux notification from our own ping, /compact, or handoff turn.
+    since = read_str_file(sdir / "quiet")
+    if since:
+        unlink_quiet(sdir / "quiet")
+        if mux == "cmux":
+            spawn_detached(["quiet", str(sdir), harness, pane, since])
+
+    owner_pid = find_owner_pid(harness)
+    if harness == "claude" and owner_pid <= 0:
+        log_line(harness, sid, "skip: no CLAUDE_PID")
+        return
+    owner_start = process_started(owner_pid)
+    if harness == "agy" and not owner_start:
+        log_line(harness, sid, "skip: no agy pid")
+        return
+
+    cwd = _extract_cwd(payload)
+
+    # Phase 2 of idle handoff: the handoff turn just finished; verify sentinel & auto-clear.
+    if (sdir / "handoff_pending").exists():
+        kill_timers(sdir)
+        tpid = spawn_detached(
+            ["clear-handoff", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
+        )
+        try:
+            (sdir / f"timer.{tpid}").touch()
+        except OSError:
+            pass
+        return
+
+    cfg = load_config(harness, sid)
+    if cfg["disabled"]:
+        return
+    if read_int_file(sdir / "pings", 0) > cfg["pings"]:
+        log_line(harness, sid, "skip: done")
+        return
+
+    kill_timers(sdir)
+    tpid = spawn_detached(
+        ["timer", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
+    )
+    try:
+        (sdir / f"timer.{tpid}").touch()
+    except OSError:
+        pass
+
+
+def on_claude_prompt(sid: str, sdir: Path, payload: dict) -> None:
+    prompt = str(payload.get("prompt") or "")
+    pending = read_str_file(sdir / "pending")
+    unlink_quiet(sdir / "pending")
+    unlink_quiet(sdir / "quiet")
+    if pending and prompt == pending:
+        sent_at = sdir / "sent_at"
+        if sent_at.exists():
+            try:
+                sent_at.replace(sdir / "quiet")
+            except OSError:
+                pass
+        return
+    kill_timers(sdir)
+    unlink_quiet(sdir / "handoff_pending")
+    (sdir / "pings").write_text("0", encoding="utf-8")
+
+
+def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) -> None:
+    if agy_is_subagent(payload):
+        return
+
+    step_idx, transcript_prompt = agy_latest_user_step(transcript) if transcript else (-1, "")
+    payload_prompt = extract_user_request(
+        str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
+    )
+    last_seen = read_int_file(sdir / "last_user_step", -1)
+    pending = read_str_file(sdir / "pending")
+
+    # Check if this invocation is our own pending prompt BEFORE killing timers so
+    # send_payload() isn't SIGTERM'd between Enter and committing state.
+    is_own_pending = False
+    if pending:
+        if payload_prompt == pending or (step_idx > last_seen and transcript_prompt == pending):
+            is_own_pending = True
+        elif step_idx == last_seen and (not payload_prompt or payload_prompt == transcript_prompt):
+            is_own_pending = True
+
+    if is_own_pending:
+        unlink_quiet(sdir / "pending")
+        sent_at = sdir / "sent_at"
+        if sent_at.exists():
+            try:
+                sent_at.replace(sdir / "quiet")
+            except OSError:
+                pass
+        if step_idx > last_seen:
+            (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+        if pending in ("/compact", "/clear"):
+            cfg = load_config("agy", sid)
+            if read_int_file(sdir / "pings", 0) <= cfg["pings"]:
+                (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
+        return
+
+    # Real user turn: cancel pending timer and any in-flight idle handoff auto-clear.
+    kill_timers(sdir)
+    unlink_quiet(sdir / "handoff_pending")
+
+    if step_idx > last_seen:
+        new_prompt = transcript_prompt
+    elif payload_prompt and payload_prompt != transcript_prompt:
+        new_prompt = payload_prompt
+    else:
+        new_prompt = ""
+
+    if new_prompt in ("/compact", "/clear"):
+        unlink_quiet(sdir / "pending")
+        unlink_quiet(sdir / "quiet")
+        if step_idx > last_seen:
+            (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+        cfg = load_config("agy", sid)
+        (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
+        return
+
+    if new_prompt and new_prompt != WARM_PROMPT:
+        unlink_quiet(sdir / "pending")
+        unlink_quiet(sdir / "quiet")
+        if step_idx > last_seen:
+            (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+        (sdir / "pings").write_text("0", encoding="utf-8")
+
+
+def on_session_end(harness: str, sdir: Path, payload: dict) -> None:
+    if harness == "agy" and agy_is_subagent(payload):
+        return
+    kill_timers(sdir)
+    shutil.rmtree(sdir, ignore_errors=True)
+
+
+# ---- Detached workers ----
+
+def still_current(sdir: Path) -> bool:
+    return (sdir / f"timer.{os.getpid()}").exists()
+
+
+def session_idle(
+    harness: str,
+    sid: str,
+    sdir: Path,
+    transcript: str,
+    armed_at: float,
+    owner_pid: int,
+    owner_start: str,
+) -> bool:
+    if not still_current(sdir):
+        return False
+    if transcript:
+        active = last_activity_epoch(harness, transcript)
+        if active > armed_at:
+            log_line(harness, sid, "skip: session active")
+            return False
+    if not owner_start or process_started(owner_pid) != owner_start:
+        proc_name = "claude" if harness == "claude" else "agy"
+        log_line(harness, sid, f"skip: {proc_name} exited")
+        return False
+    return True
+
+
+def confirm_input_idle(harness: str, sid: str, mux: str, pane: str) -> bool:
+    """Confirm input box is visible, not spinning, and empty twice across settle_seconds."""
+    settle = settle_seconds()
+    for i in range(2):
+        if i > 0:
+            time.sleep(settle)
+        screen = read_screen(mux, pane)
+        if screen is None:
+            log_line(harness, sid, "skip: cannot read screen")
+            return False
+        box, busy = parse_input_box(screen)
+        if box is None:
+            log_line(harness, sid, "skip: cannot read screen")
+            return False
+        if busy:
+            log_line(harness, sid, "skip: agent busy")
+            return False
+        if input_text_from_box(box):
+            log_line(harness, sid, "skip: draft in input")
+            return False
+    return True
+
+
+def deliver_text(
+    harness: str,
+    sid: str,
+    sdir: Path,
+    transcript: str,
+    mux: str,
+    pane: str,
+    armed_at: float,
+    owner_pid: int,
+    owner_start: str,
+    text: str,
+    next_pings: int | None,
+) -> tuple[bool, str]:
+    """Type `text`, verify read-back (or single-call hc send), press Enter, and commit state.
+
+    Returns (sent_ok, sent_at_iso).
+    """
+    if harness == "agy" and transcript:
+        step_idx, _ = agy_latest_user_step(transcript)
+        if step_idx >= 0:
+            (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+
+    (sdir / "pending").write_text(text, encoding="utf-8")
+    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (sdir / "sent_at").write_text(now_iso, encoding="utf-8")
+
+    prev_pings = read_int_file(sdir / "pings", 0)
+
+    if mux == "hc":
+        # hc pastes and submits in one call and holds while a draft is unfinished, so there
+        # is no typed-but-unsent read-back. Commit pings before sending to avoid racing hooks.
+        if not still_current(sdir):
+            unlink_quiet(sdir / "pending")
+            unlink_quiet(sdir / "sent_at")
+            return False, now_iso
+        if next_pings is not None:
+            (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
+        unlink_quiet(sdir / f"timer.{os.getpid()}")
+        if not hc_send(pane, text):
+            if next_pings is not None:
+                (sdir / "pings").write_text(str(prev_pings), encoding="utf-8")
+            unlink_quiet(sdir / "pending")
+            unlink_quiet(sdir / "sent_at")
+            log_line(harness, sid, "error: send failed")
+            return False, now_iso
+        return True, now_iso
+
+    if not type_text(mux, pane, text):
+        unlink_quiet(sdir / "pending")
+        unlink_quiet(sdir / "sent_at")
+        log_line(harness, sid, "error: send failed")
+        return False, now_iso
+
+    if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
+        unlink_quiet(sdir / "pending")
+        unlink_quiet(sdir / "sent_at")
+        return False, now_iso
+
+    # Enter submits the whole box, so press it only while the box holds our text alone.
+    matched = False
+    for _ in range(10):
+        screen = read_screen(mux, pane)
+        if screen is not None:
+            box, busy = parse_input_box(screen)
+            if box is not None and not busy and box_holds_exact(box, text):
+                matched = True
+                break
+        time.sleep(0.2)
+
+    if not matched:
+        unlink_quiet(sdir / "pending")
+        unlink_quiet(sdir / "sent_at")
+        log_line(harness, sid, "abort: input changed, ping left unsent")
+        return False, now_iso
+
+    # Commit pings and release timer.<pid> BEFORE pressing Enter so an immediate
+    # PreInvocation / UserPromptSubmit hook cannot SIGTERM us before state is written.
+    if next_pings is not None:
+        (sdir / "pings").write_text(str(next_pings), encoding="utf-8")
+    unlink_quiet(sdir / f"timer.{os.getpid()}")
+
+    if not press_enter(mux, pane):
+        if next_pings is not None:
+            (sdir / "pings").write_text(str(prev_pings), encoding="utf-8")
+        unlink_quiet(sdir / "pending")
+        unlink_quiet(sdir / "sent_at")
+        log_line(harness, sid, "error: send failed")
+        return False, now_iso
+
+    # If a slash-command autocomplete popup consumed the first Enter leaving the command
+    # alone in the box (and hooks haven't consumed pending), press Enter once more.
+    if text.startswith("/"):
+        time.sleep(0.4)
+        if (sdir / "pending").exists():
+            screen2 = read_screen(mux, pane)
+            if screen2 is not None:
+                box2, busy2 = parse_input_box(screen2)
+                if box2 is not None and not busy2 and box_holds_exact(box2, text):
+                    press_enter(mux, pane)
+
+    return True, now_iso
+
+
+def run_timer(
+    sdir_str: str,
+    harness: str,
+    transcript: str,
+    cwd: str,
+    mux: str,
+    pane: str,
+    owner_pid_str: str,
+    owner_start: str,
+) -> None:
+    sdir = Path(sdir_str)
+    sid = sdir.name
+    owner_pid = int(owner_pid_str) if owner_pid_str.isdigit() else 0
+    timer_marker = sdir / f"timer.{os.getpid()}"
+
+    try:
+        time.sleep(flush_seconds())
+        if not still_current(sdir):
+            return
+
+        cfg = load_config(harness, sid)
+        if cfg["disabled"]:
+            return
+
+        if harness == "agy" and (not transcript or not os.path.isfile(transcript)):
+            log_line(harness, sid, "skip: no transcript")
+            return
+
+        ttl: int | None = None
+        if harness == "claude":
+            ttl = claude_cache_ttl(transcript)
+            if ttl is None:
+                log_line(harness, sid, "skip: no cache info")
+                return
+
+        tokens = context_tokens(harness, transcript)
+        if tokens < cfg["min_tokens"]:
+            log_line(harness, sid, f"skip: small context tokens={tokens} min={cfg['min_tokens']}")
+            return
+
+        if harness == "claude":
+            assert ttl is not None
+            computed_delay = ttl - min(300, ttl // 5)
+            wait = cfg["delay"] if cfg["delay"] is not None else computed_delay
+            armed_at = max(time.time(), last_activity_epoch(harness, transcript))
+            log_line(
+                harness,
+                sid,
+                f"armed ttl={ttl} delay={computed_delay} sleep={wait} tokens={tokens} "
+                f"pings={read_int_file(sdir / 'pings', 0)}/{cfg['pings']} action={cfg['action']}",
+            )
+        else:
+            wait = cfg["delay"] if cfg["delay"] is not None else 1800
+            armed_at = max(time.time(), last_activity_epoch(harness, transcript))
+            log_line(
+                harness,
+                sid,
+                f"armed sleep={wait}s tokens={tokens} "
+                f"pings={read_int_file(sdir / 'pings', 0)}/{cfg['pings']} action={cfg['action']}",
+            )
+
+        time.sleep(wait)
+        if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
+            return
+        if not confirm_input_idle(harness, sid, mux, pane):
+            return
+        if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
+            return
+
+        # Re-read config at fire time so toggling action/disabled takes effect live.
+        cfg = load_config(harness, sid)
+        if cfg["disabled"]:
+            return
+
+        if harness == "agy":
+            tokens_now = context_tokens(harness, transcript)
+            if tokens_now < cfg["min_tokens"]:
+                log_line(harness, sid, f"skip: small context tokens={tokens_now} min={cfg['min_tokens']}")
+                return
+
+        n = read_int_file(sdir / "pings", 0) + 1
+        is_final = n > cfg["pings"]
+        if not is_final:
+            text = WARM_PROMPT
+            what = f"warm {n}/{cfg['pings']}"
+        elif cfg["action"] == "handoff":
+            text = handoff_prompt()
+            what = "handoff"
+            (sdir / "handoff_pending").write_text(
+                json.dumps({"armed_since": time.time(), "cwd": cwd}),
+                encoding="utf-8",
+            )
+        else:
+            text = "/compact"
+            what = "compact"
+
+        sent, now_iso = deliver_text(
+            harness, sid, sdir, transcript, mux, pane, armed_at, owner_pid, owner_start, text, n
+        )
+        if not sent:
+            if what == "handoff":
+                unlink_quiet(sdir / "handoff_pending")
+            return
+
+        if text == "/compact" and mux == "cmux" and (sdir / "pending").exists():
+            spawn_detached(["quiet", str(sdir), harness, pane, now_iso])
+        log_line(harness, sid, what)
+    finally:
+        unlink_quiet(timer_marker)
+
+
+def run_clear_handoff(
+    sdir_str: str,
+    harness: str,
+    transcript: str,
+    cwd: str,
+    mux: str,
+    pane: str,
+    owner_pid_str: str,
+    owner_start: str,
+) -> None:
+    """After an idle handoff turn ends, verify the sentinel on disk and submit /clear."""
+    sdir = Path(sdir_str)
+    sid = sdir.name
+    owner_pid = int(owner_pid_str) if owner_pid_str.isdigit() else 0
+    timer_marker = sdir / f"timer.{os.getpid()}"
+    pending_marker = sdir / "handoff_pending"
+
+    try:
+        time.sleep(flush_seconds())
+        if not still_current(sdir) or not pending_marker.exists():
+            return
+
+        try:
+            meta = json.loads(pending_marker.read_text(encoding="utf-8"))
+        except Exception:
+            unlink_quiet(pending_marker)
+            log_line(harness, sid, "skip: handoff metadata unreadable")
+            return
+
+        armed_since = float(meta.get("armed_since") or 0.0)
+        handoff_cwd = str(meta.get("cwd") or cwd or "")
+
+        found = find_fresh_handoff_sentinel(handoff_cwd, armed_since)
+        if not found:
+            unlink_quiet(pending_marker)
+            log_line(harness, sid, "skip: handoff not armed")
+            return
+
+        armed_at = max(time.time(), last_activity_epoch(harness, transcript))
+        if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
+            unlink_quiet(pending_marker)
+            return
+        if not confirm_input_idle(harness, sid, mux, pane):
+            unlink_quiet(pending_marker)
+            return
+        if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
+            unlink_quiet(pending_marker)
+            return
+
+        found = find_fresh_handoff_sentinel(handoff_cwd, armed_since)
+        if not found:
+            unlink_quiet(pending_marker)
+            log_line(harness, sid, "skip: handoff sentinel gone")
+            return
+        _, handoff_path = found
+
+        unlink_quiet(pending_marker)
+        sent, now_iso = deliver_text(
+            harness, sid, sdir, transcript, mux, pane, armed_at, owner_pid, owner_start, "/clear", None
+        )
+        if not sent:
+            return
+        if mux == "cmux" and (sdir / "pending").exists():
+            spawn_detached(["quiet", str(sdir), harness, pane, now_iso])
+        log_line(harness, sid, f"handoff: cleared ({handoff_path})")
+    finally:
+        unlink_quiet(timer_marker)
+
+
+def run_quiet(sdir_str: str, harness: str, surface: str, since_iso: str) -> None:
+    sid = Path(sdir_str).name
+    ids: list[str] = []
+    for _ in range(10):
+        time.sleep(1)
+        r = run_mux(cmux_cmd("--json", "list-notifications"))
+        if not r or r.returncode != 0:
+            continue
+        try:
+            items = json.loads(r.stdout)
+        except Exception:
+            continue
+        if isinstance(items, list):
+            ids = [
+                str(item.get("id"))
+                for item in items
+                if isinstance(item, dict)
+                and item.get("surface_id") == surface
+                and str(item.get("created_at") or "") >= since_iso
+                and item.get("id")
+            ]
+            if ids:
+                break
+    if not ids:
+        log_line(harness, sid, "quiet: none")
+        return
+    dismissed = 0
+    for nid in ids:
+        r = run_mux(cmux_cmd("dismiss-notification", "--id", nid))
+        if r and r.returncode == 0:
+            dismissed += 1
+    log_line(harness, sid, f"quiet: dismissed {dismissed}")
+
+
+# ---- CLI entry point ----
+
+def detect_harness(explicit: str | None, event: str, payload: dict) -> str:
+    if explicit in ("claude", "agy"):
+        return explicit
+    if event == "UserPromptSubmit":
+        return "claude"
+    if event == "PreInvocation":
+        return "agy"
+    if "conversationId" in payload or "conversation_id" in payload or "hookEventName" in payload:
+        return "agy"
+    return "claude"
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    explicit_harness: str | None = None
+    if len(args) >= 2 and args[0] == "--harness":
+        explicit_harness = args[1]
+        args = args[2:]
+
+    event = args[0] if args else ""
+
+    if event == "timer" and len(args) >= 9:
+        run_timer(*args[1:9])
+        return
+    if event == "clear-handoff" and len(args) >= 9:
+        run_clear_handoff(*args[1:9])
+        return
+    if event == "quiet" and len(args) >= 5:
+        run_quiet(*args[1:5])
+        return
+
+    raw = sys.stdin.read()
+    bad_json = False
+    payload: dict[str, Any] = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+            else:
+                bad_json = True
+        except Exception:
+            bad_json = True
+
+    harness = detect_harness(explicit_harness, event, payload)
+
+    cfg = load_config(harness)
+    if cfg["disabled"]:
+        respond(harness)
+        return
+
+    try:
+        if harness == "claude":
+            sid_raw = str(payload.get("session_id") or "")
+            sid = re.sub(r"[^A-Za-z0-9_-]", "", sid_raw)
+            transcript = str(payload.get("transcript_path") or "")
+            if bad_json or not sid:
+                log_line(harness, "?", f"error: bad input event={event}")
+                return
+            sdir = data_dir(harness) / sid
+            sdir.mkdir(parents=True, exist_ok=True)
+            if event == "Stop":
+                on_stop(harness, sid, sdir, payload, transcript)
+            elif event == "UserPromptSubmit":
+                on_claude_prompt(sid, sdir, payload)
+            elif event == "SessionEnd":
+                on_session_end(harness, sdir, payload)
+            else:
+                log_line(harness, sid, f"error: unknown event={event}")
+        else:
+            sid_raw = str(payload.get("conversationId") or payload.get("conversation_id") or "")
+            sid = re.sub(r"[^A-Za-z0-9_-]", "", sid_raw)
+            transcript = agy_resolve_transcript_path(payload)
+            if sid and not bad_json:
+                sdir = data_dir(harness) / sid
+                sdir.mkdir(parents=True, exist_ok=True)
+                if event == "Stop":
+                    on_stop(harness, sid, sdir, payload, transcript)
+                elif event == "PreInvocation":
+                    on_agy_pre_invocation(sid, sdir, payload, transcript)
+                elif event == "SessionEnd":
+                    on_session_end(harness, sdir, payload)
+            elif bad_json:
+                log_line(harness, "?", f"error: bad input event={event}")
+    except Exception as exc:
+        log_line(harness, "?", f"error: {event}: {exc}")
+
+    respond(harness)
+
+
+if __name__ == "__main__":
+    main()
