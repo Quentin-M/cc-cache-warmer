@@ -304,7 +304,7 @@ class DeliverConcurrencyTest(unittest.TestCase):
         os.environ.update(self.old_env)
         self.tmp.cleanup()
 
-    def _arm_sdir(self, name: str = "S1", pings: int = 0) -> tuple[Path, int]:
+    def _arm_sdir(self, name: str = "S1", pings: int = 0) -> tuple[Path, str]:
         sdir = self.td / "data" / name
         sdir.mkdir(parents=True, exist_ok=True)
         (sdir / "pings").write_text(str(pings), encoding="utf-8")
@@ -353,7 +353,7 @@ class DeliverConcurrencyTest(unittest.TestCase):
             with mock.patch.object(hcw, "spawn_detached") as sp:
                 hcw.on_stop("claude", "S-fast", sdir, {"cwd": str(self.td)}, "")
                 sp.assert_not_called()
-            self.assertGreater(hcw.read_gen(sdir), gen)
+            self.assertNotEqual(hcw.read_gen(sdir), gen)
             return "ok"
 
         with mock.patch.object(hcw, "hc_submit", side_effect=fake_hc_submit):
@@ -460,6 +460,24 @@ class DeliverConcurrencyTest(unittest.TestCase):
             self.assertFalse(ok)
             self.kill_mock.assert_called_with(os.getpid(), signal.SIGTERM)
             self.assertFalse(sdir.exists())
+
+    def test_hc_submit_held_exiting_zero_on_sigterm_is_not_reported_ok(self):
+        fake_bin = self.td / "bin"
+        fake_bin.mkdir()
+        fake_hc = fake_bin / "hc"
+        fake_hc.write_text(
+            "#!/usr/bin/env python3\n"
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        fake_hc.chmod(0o755)
+        os.environ["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+        os.environ["HARNESS_CACHE_WARMER_HC_HOLD"] = "0.2"
+
+        status = hcw.hc_submit("claude", "S-sigterm0", "pane-1", "ping")
+        self.assertEqual(status, "held")
 
 
 if __name__ == "__main__":

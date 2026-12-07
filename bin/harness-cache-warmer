@@ -38,6 +38,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -827,11 +828,16 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
     """
     proc: subprocess.Popen | None = None
     term_received = False
+    signaled_by_us = False
+
+    def _pgroup_done(p: subprocess.Popen) -> bool:
+        return p.poll() is not None and not _pgroup_alive(p.pid)
 
     def _on_term(_signum: int, _frame: Any) -> None:
-        nonlocal term_received
+        nonlocal term_received, signaled_by_us
         term_received = True
-        if proc is not None and proc.poll() is None:
+        if proc is not None and not _pgroup_done(proc):
+            signaled_by_us = True
             _terminate_proc(proc)
 
     # Install SIGTERM handler BEFORE spawning so a cancellation during startup never orphans hc.
@@ -852,22 +858,30 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
             return "error"
 
         if term_received:
-            rc = _terminate_proc(proc)
-            return "ok" if rc == 0 else "cancelled"
+            already_ok = (not signaled_by_us) and _pgroup_done(proc) and (proc.returncode == 0)
+            if not already_ok:
+                signaled_by_us = True
+                _terminate_proc(proc)
+            return "ok" if already_ok else "cancelled"
 
         deadline = time.monotonic() + hc_hold_seconds()
-        while proc.poll() is None and not term_received:
+        while (not _pgroup_done(proc)) and not term_received:
             if time.monotonic() >= deadline:
-                rc = _terminate_proc(proc)
-                if rc == 0:
+                already_ok = (not signaled_by_us) and _pgroup_done(proc) and (proc.returncode == 0)
+                if already_ok:
                     return "ok"
+                signaled_by_us = True
+                _terminate_proc(proc)
                 log_line(harness, sid, "abort: hc send held, ping left unsent")
                 return "held"
             time.sleep(0.05)
 
         if term_received:
-            rc = _terminate_proc(proc)
-            return "ok" if rc == 0 else "cancelled"
+            already_ok = (not signaled_by_us) and _pgroup_done(proc) and (proc.returncode == 0)
+            if not already_ok:
+                signaled_by_us = True
+                _terminate_proc(proc)
+            return "ok" if already_ok else "cancelled"
 
         if proc.returncode != 0:
             log_line(harness, sid, "error: send failed")
@@ -995,45 +1009,39 @@ def find_owner_pid(harness: str) -> int:
 
 @contextlib.contextmanager
 def session_lock(sdir: Path):
-    """Exclusive per-session lock serializing hook handlers and timer state updates.
+    """Exclusive state lock serializing hook handlers and timer state updates.
 
-    Stored beside sdir (`<sdir.parent>/<sdir.name>.lock`) so SessionEnd removing
-    sdir never unlinks the lock inode and never causes a waking worker to recreate sdir.
+    Uses a single lock file in `sdir.parent` (`.session.lock`) so SessionEnd removing
+    `sdir` never unlinks the lock inode, never causes a waking worker to recreate `sdir`,
+    and never accumulates per-session lock files. Raises OSError on lock failure rather
+    than running state transitions unlocked.
     """
-    fd = None
+    sdir.parent.mkdir(parents=True, exist_ok=True)
+    fd = open(sdir.parent / ".session.lock", "a+", encoding="utf-8")
     try:
-        sdir.parent.mkdir(parents=True, exist_ok=True)
-        fd = open(sdir.parent / f"{sdir.name}.lock", "a+", encoding="utf-8")
         fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
-        yield True
-    except OSError:
-        yield False
+        yield
     finally:
-        if fd is not None:
-            try:
-                fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                fd.close()
-            except OSError:
-                pass
-
-
-def read_gen(sdir: Path) -> int:
-    return read_int_file(sdir / "gen", 0)
-
-
-def bump_gen(sdir: Path) -> int:
-    """Advance per-session generation monotonically (must be called under session_lock)."""
-    cur = read_gen(sdir)
-    nxt = max(cur + 1, time.time_ns())
-    if sdir.is_dir():
         try:
-            (sdir / "gen").write_text(str(nxt), encoding="utf-8")
+            fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
         except OSError:
             pass
-    return nxt
+        try:
+            fd.close()
+        except OSError:
+            pass
+
+
+def read_gen(sdir: Path) -> str:
+    return read_str_file(sdir / "gen")
+
+
+def bump_gen(sdir: Path) -> str:
+    """Advance per-session generation to a fresh non-colliding token (must run under session_lock)."""
+    token = uuid.uuid4().hex
+    if sdir.is_dir():
+        (sdir / "gen").write_text(token, encoding="utf-8")
+    return token
 
 
 def kill_timers(sdir: Path) -> None:
@@ -1173,14 +1181,14 @@ def on_claude_prompt(sid: str, sdir: Path, payload: dict) -> None:
     with session_lock(sdir):
         sdir.mkdir(parents=True, exist_ok=True)
         pending = read_str_file(sdir / "pending")
-        unlink_quiet(sdir / "pending")
         unlink_quiet(sdir / "quiet")
         if pending and prompt == pending:
             pending_pings_path = sdir / "pending_pings"
             pending_pings = read_str_file(pending_pings_path)
-            unlink_quiet(pending_pings_path)
             if pending_pings:
                 (sdir / "pings").write_text(pending_pings, encoding="utf-8")
+                unlink_quiet(pending_pings_path)
+            unlink_quiet(sdir / "pending")
             sent_at = sdir / "sent_at"
             if sent_at.exists():
                 try:
@@ -1189,6 +1197,7 @@ def on_claude_prompt(sid: str, sdir: Path, payload: dict) -> None:
                     pass
             return
         kill_timers(sdir)
+        unlink_quiet(sdir / "pending")
         unlink_quiet(sdir / "pending_pings")
         unlink_quiet(sdir / "sent_at")
         unlink_quiet(sdir / "handoff_pending")
@@ -1220,12 +1229,12 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
                 is_own_pending = True
 
         if is_own_pending:
-            unlink_quiet(sdir / "pending")
             pending_pings_path = sdir / "pending_pings"
             pending_pings = read_str_file(pending_pings_path)
-            unlink_quiet(pending_pings_path)
             if pending_pings:
                 (sdir / "pings").write_text(pending_pings, encoding="utf-8")
+                unlink_quiet(pending_pings_path)
+            unlink_quiet(sdir / "pending")
             sent_at = sdir / "sent_at"
             if sent_at.exists():
                 try:
@@ -1341,7 +1350,7 @@ def deliver_text(
     text: str,
     next_pings: int | None,
     handoff_meta: str | None = None,
-    my_gen: int | None = None,
+    my_gen: str | None = None,
 ) -> tuple[bool, str]:
     """Type `text`, verify read-back (or single-call hc send), press Enter, and commit state.
 
@@ -1359,6 +1368,8 @@ def deliver_text(
         if not sdir.is_dir() or not still_current(sdir):
             return False, ""
         cur_gen = read_gen(sdir)
+        if not cur_gen:
+            return False, ""
         if my_gen is None:
             my_gen = cur_gen
         elif cur_gen != my_gen:
@@ -1495,9 +1506,9 @@ def run_timer(
     try:
         time.sleep(flush_seconds())
         with session_lock(sdir):
-            if not sdir.is_dir() or not still_current(sdir):
-                return
             my_gen = read_gen(sdir)
+            if not sdir.is_dir() or not still_current(sdir) or not my_gen:
+                return
 
         cfg = load_config(harness, sid)
         if cfg["disabled"]:
@@ -1625,9 +1636,9 @@ def run_clear_handoff(
     try:
         time.sleep(flush_seconds())
         with session_lock(sdir):
-            if not sdir.is_dir() or not still_current(sdir) or not pending_marker.exists():
-                return
             my_gen = read_gen(sdir)
+            if not sdir.is_dir() or not still_current(sdir) or not pending_marker.exists() or not my_gen:
+                return
             try:
                 meta = json.loads(pending_marker.read_text(encoding="utf-8"))
             except Exception:

@@ -12,12 +12,12 @@ All 8 blocking findings across rounds 1–4 reduce to three root causes:
 
 ## Design changes
 
-### 1. External per-session lock (`<sdir>.lock`) + monotonic nanosecond generation (`<sdir>/gen`)
+### 1. External state lock (`<data_dir>/.session.lock`) + non-colliding UUID generation (`<sdir>/gen`)
 
-All session state transitions run under an exclusive `fcntl.flock` on `<sdir.parent>/<sid>.lock` (never held across `sleep`, `hc_submit`, `type_text`, or `press_enter`):
+All session state transitions run under an exclusive `fcntl.flock` on `<sdir.parent>/.session.lock` (never held across `sleep`, `hc_submit`, `type_text`, or `press_enter`):
 
-- **Lock file outside `sdir`:** `<sdir>.lock` is a sibling of `sdir` in `data_dir(harness)` and is never deleted by `SessionEnd`. `session_lock(sdir)` never calls `sdir.mkdir()`, so a cancelled worker acquiring the lock after `SessionEnd` (`shutil.rmtree(sdir)`) sees `not sdir.is_dir()` and exits without resurrecting `sdir` or locking an unlinked inode.
-- **Monotonic non-colliding `gen`:** `<sdir>/gen` stores `max(cur + 1, time.time_ns())`. Even if `SessionEnd` deletes `sdir` and a resumed session with the same `sid` recreates it, the new `gen` cannot collide with any pre-`SessionEnd` worker's `my_gen`.
+- **Single lock file outside `sdir`:** `.session.lock` lives in `data_dir(harness)` and is never deleted by `SessionEnd` (no unlinked-inode race, no per-session lock file accumulation). `session_lock(sdir)` never calls `sdir.mkdir()` and fails closed (raises `OSError`) if lock acquisition fails.
+- **Non-colliding UUID `gen`:** `<sdir>/gen` stores a fresh `uuid.uuid4().hex` token (failing closed on write error), so even across `SessionEnd` and wall-clock adjustments a recreated session can never collide with an old worker's `my_gen`.
 - **Who increments `gen`:** ONLY `kill_timers(sdir)` (always called unconditionally under `session_lock`, even when no `timer.*` file exists — invoked by `on_stop` re-arm, real user prompts in `on_claude_prompt` / `on_agy_pre_invocation`, and `on_session_end`).
 - **Who NEVER increments `gen`:** our own matching prompt hook (`prompt == pending` in `on_claude_prompt`, `is_own_pending` in `on_agy_pre_invocation`).
 - **Eager `pending_pings` commit on own prompt:** Alongside `pending`, `deliver_text` writes `pending_pings = str(next_pings)` (when `next_pings is not None`). When our own prompt hook consumes `pending`, it atomically commits `pings = pending_pings` and unlinks `pending_pings` without bumping `gen`. That ensures even if our own turn finishes and fires `on_stop` *before* `hc_submit` returns, `on_stop` already sees the updated `pings` count.
@@ -43,11 +43,11 @@ This removes `<sdir>/send_owner` completely and rules out every Group B race by 
 - Validate `HC_HOLD` with `math.isfinite(val) and val > 0` (fallback `5.0`).
 - Install the `SIGTERM` handler **before** `subprocess.Popen(..., start_new_session=True)`.
 - `_terminate_proc(proc)` signals the entire process group (`os.killpg(pgid, SIGTERM)`), waits until both `proc.poll() is not None` and `os.killpg(pgid, 0)` raises `ProcessLookupError` (up to `0.3s`), then escalates to `SIGKILL` on the process group.
-- If `proc` already exited with `returncode == 0` when `SIGTERM` or the `HC_HOLD` deadline arrives, return `"ok"` rather than `"cancelled"` / `"held"`.
+- The wait loop tracks the entire process group (`_pgroup_done(proc)`), and `hc_submit` only reports `"ok"` when the process group had already exited with `returncode == 0` *before* `hc_submit` sent `SIGTERM` (a held `hc` that traps `SIGTERM` and exits `0` is still `"held"` / `"cancelled"`).
 
 ### 3. Non-vacuous E2E + deterministic concurrency unit tests
 
-- E2E row 53 waits on `FAKE_HC_STARTED` (`$T/hc-started`) created by fake `hc send` before sleeping, and asserts `[ -f "$T/hc-started" ]`.
+- E2E rows 53–54 record fake `hc send`'s PID in `FAKE_HC_STARTED` (`$T/hc-started`) before sleeping, and verify via `pid_dead` that both `os.kill(pid, 0)` and `os.killpg(pid, 0)` raise `ProcessLookupError` (`ESRCH`).
 - Unit tests in `tests/test_unit.py` directly exercise:
   1. Own `UserPromptSubmit` (and even a fast `Stop`) running *while* `hc_submit` is still in flight → `pending_pings` commits `pings` cleanly, `hc_submit` returning `"ok"` does not double-count or lose the increment.
   2. Real user prompt running *while* `hc_submit` is held → `gen` bumped + `pings` reset to `0` → cancelled worker touches zero shared files.

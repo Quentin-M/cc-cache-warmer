@@ -39,7 +39,7 @@ case $name in
     esac ;;
   hc) case $1 in
       read) op=read ;;
-      send) op=send; [ -z "${FAKE_HC_STARTED:-}" ] || : >"$FAKE_HC_STARTED"; [ -z "${FAKE_HC_HOLD:-}" ] || sleep "$FAKE_HC_HOLD" ;; # paste and Enter in one call; FAKE_HC_HOLD: held on a draft
+      send) op=send; [ -z "${FAKE_HC_STARTED:-}" ] || printf '%s\n' "$$" >"$FAKE_HC_STARTED"; [ -z "${FAKE_HC_HOLD:-}" ] || sleep "$FAKE_HC_HOLD" ;; # paste and Enter in one call; FAKE_HC_HOLD: held on a draft
     esac ;;
   tmux) case $1:$4 in
       display-message:*) echo "${FAKE_TMUX_MODE:-0}"; exit 0 ;;
@@ -178,6 +178,20 @@ check() { # check ROW DESC CONDITION...
 }
 has_log() { log | grep -q -- "$1"; }
 no_sends() { [ "$(sends)" -eq 0 ]; }
+pid_dead() {
+  python3 -c '
+import os, sys
+pid = int(open(sys.argv[1], encoding="utf-8").read().strip())
+for fn in (os.kill, os.killpg):
+    try:
+        fn(pid, 0)
+        sys.exit(1)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        sys.exit(1)
+' "$1" 2>/dev/null
+}
 
 # Row 1: 1h cache arms at 3300 s, and the hook returns fast.
 setup r1; transcript 1h 200000
@@ -486,12 +500,12 @@ check 52 "toggling action in config.json while timer sleeps takes effect live" \
 
 # Rows 53-54: a held hc send dies with its timer, or is dropped once it holds past HC_HOLD.
 setup r53; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7 FAKE_HC_HOLD=30 FAKE_HC_STARTED="$T/hc-started"; hook Stop
-for _ in $(seq 40); do [ -f "$T/hc-started" ] && break; sleep 0.25; done
+for _ in $(seq 40); do [ -s "$T/hc-started" ] && break; sleep 0.25; done
 hook UserPromptSubmit "my own prompt"; sleep 2
-check 53 "a prompt during a held hc send cancels it" eval "[ -f '$T/hc-started' ] && no_sends && ! has_log warm && ! pgrep -f '$T/bin/hc send' >/dev/null"
+check 53 "a prompt during a held hc send cancels it" eval "[ -s '$T/hc-started' ] && no_sends && ! has_log warm && pid_dead '$T/hc-started'"
 
-setup r54; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7 FAKE_HC_HOLD=30 CC_CACHE_WARMER_HC_HOLD=1; hook Stop; wait_fire; sleep 1
-check 54 "an hc send held past HC_HOLD is dropped" eval "no_sends && has_log 'abort: hc send held' && ! pgrep -f '$T/bin/hc send' >/dev/null"
+setup r54; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7 FAKE_HC_HOLD=30 FAKE_HC_STARTED="$T/hc-started" CC_CACHE_WARMER_HC_HOLD=1; hook Stop; wait_fire; sleep 1
+check 54 "an hc send held past HC_HOLD is dropped" eval "[ -s '$T/hc-started' ] && no_sends && has_log 'abort: hc send held' && pid_dead '$T/hc-started'"
 
 echo "$FAILS failed" | tee -a "$RESULTS"
 exit $((FAILS > 0))
