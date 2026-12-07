@@ -1,0 +1,25 @@
+{
+  "harness-cache-warmer": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/harness-cache-warmer --harness agy PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/handoff-load.py --harness agy",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/harness-cache-warmer --harness agy Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

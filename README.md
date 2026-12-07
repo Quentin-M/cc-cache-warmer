@@ -1,62 +1,109 @@
-# cc-cache-warmer
+# harness-cache-warmer
 
-A Claude Code plugin that keeps an idle session's prompt cache warm for a few
-cache lifetimes, then runs `/compact` on it.
+A plugin for **Claude Code** and **Antigravity CLI (`agy`)** that keeps an idle session's prompt cache warm for a few cycles, then either compacts it (`/compact`) or writes a curated handoff and clears it (`/clear`) so the fresh session loads the handoff on `SessionStart`.
 
-When you leave a session idle past its cache TTL (1 hour on a Claude
-subscription, 5 minutes on an API key), your next message rewrites the whole
-context into the cache. On a long session that rewrite is the most expensive
-turn you send. This plugin sends a short keep-alive prompt just before the
-cache expires, so the next turn reads the cache instead of rewriting it. After
-a few pings it compacts the session and stops, so a session you never come
-back to leaves a small summary to rewrite instead of the full context.
+Formerly `STRML/cc-cache-warmer` (and supersedes `STRML/agy-auto-compact`).
 
-> **Requires [cmux](https://github.com/manaflow-ai/cmux), [herdr](https://herdr.dev),
-> herdr-core (`hc`) or tmux 3.2+.** A hook can't submit a prompt to Claude Code, so the plugin
-> types into the session's own pane. `TERM_PROGRAM` picks the innermost one, and
-> `HC_TERMINAL_ID` picks hc, which sets none.
-> Claude Code in tmux inside herdr gets tmux. iTerm2 and other terminals aren't
-> supported yet. PRs welcome. Claude Code must pass `CLAUDE_PID` to hooks
-> (v2.1.214 or later).
+When you leave a session idle past its cache TTL (1 hour on a Claude subscription, 5 minutes on an API key), your next message rewrites the whole context into the cache. On a long session that rewrite is the most expensive turn you send. This plugin sends a short keep-alive prompt before expiry so the next turn reads the cache instead of rewriting it. After `N` pings it either runs `/compact` or saves a curated handoff (using the procedure from [STRML/cc-clear-handoff](https://github.com/STRML/cc-clear-handoff)) and clears the session, so a session you return to later starts cheap instead of rewriting a huge stale context.
+
+> **Requires [cmux](https://github.com/manaflow-ai/cmux), [herdr](https://herdr.dev), herdr-core (`hc`) or tmux 3.2+.** Hooks can't submit prompts or slash commands directly, so the plugin drives the session's own pane. `TERM_PROGRAM` picks the innermost multiplexer (`tmux`, `herdr`), `HC_TERMINAL_ID` picks `hc`, and `CMUX_SURFACE_ID` picks `cmux`. Claude Code must pass `CLAUDE_PID` to hooks (v2.1.214 or later); `agy` walks parent PIDs automatically.
 
 ## How it works
 
-```
+```text
 you stop typing
       │
-Stop hook ──▶ timer: wait 2 s, read the cache TTL from the transcript
+Stop hook ──▶ detach timer, wait 2 s for transcript flush
+      │       check min_tokens (and cache TTL on Claude Code)
+      ▼       sleep delay (Claude: TTL - 5 min; agy: 1800 s)
+guards: process alive? session idle? no spinner? input box empty twice (1 s apart)?
       │
-      ▼  sleep TTL - 5 min (55 min for 1h, 4 min for 5m)
-guards: Claude Code alive? session idle? input box empty twice, 1 s apart?
-      │
-      ├─ pings < N ─▶ type the keep-alive prompt ─▶ reply ends a turn ─▶ Stop again
-      ├─ pings = N ─▶ type /compact
-      └─ pings > N ─▶ nothing, until you send a message
+      ├─ pings < N ─────────────────▶ send keep-alive prompt ─▶ reply ─▶ Stop arms next
+      ├─ pings = N, action=compact ─▶ send /compact ─▶ Stop sees done
+      ├─ pings = N, action=handoff ─▶ 1. send idle handoff prompt (no modal)
+      │                               2. on next Stop, verify sentinel on disk ─▶ send /clear
+      │                               3. SessionStart loads handoff into fresh idle session
+      └─ pings > N ─────────────────▶ nothing, until you send a message
 ```
 
-Enter submits the whole input box, so the plugin presses it only after it
-reads its own text back alone in the box. If you type while it types, it
-leaves the ping unsent in your box and logs `abort: input changed`.
+- **Safe typing:** Enter submits the whole input box, so the plugin presses Enter only while the box reads back its exact text alone (handling line wraps and slash-command autocomplete). If you start typing before Enter lands, it aborts and leaves the text unsent.
+- **No unattended work after handoff:** In `handoff` mode, the plugin verifies the handoff file and sentinel exist on disk, then types `/clear` so `SessionStart` loads the handoff into the fresh session. It never auto-submits `Resume from <path>` while you are away - when you come back, the handoff is already loaded and waiting.
+- **No collision with `cc-clear-handoff`:** The handoff procedure is vendored at `vendor/cc-clear-handoff/commands/clear-handoff.md` (no git submodules, no duplicate `/clear-handoff` slash command, no interactive `register.ts` modal). `hooks/handoff-load.py` claims `~/.claude/tmp/pending-handoffs/*.path` via atomic `os.rename`, so having both `cc-clear-handoff` and `harness-cache-warmer` installed never double-injects.
+- **Quiet notifications on cmux:** After each keep-alive, `/compact`, or handoff turn, the plugin dismisses cmux notifications on its pane created since the send, leaving earlier unread notifications alone.
+- **agy-aware guards:** On `agy`, subagents, swarm workers, and waiting swarm coordinators are skipped automatically, and `CHECKPOINT` records reset measured context size to `0`.
 
-Any message you type cancels the pending timer and resets the count. The
-plugin compares each prompt with the text it last sent, so its own pings
-don't reset the count.
+## Install
 
-cmux posts a notification every time a turn ends, pings included. Only cmux
-lets the plugin clear it; on herdr and tmux a ping leaves its turn-done marker. After each
-ping's turn, the plugin dismisses the notifications on its pane created since
-it sent the ping, so pings don't leave unread markers. Notifications you had
-not read yet stay. A banner or phone push cmux already delivered can't be
-recalled.
+### Claude Code
 
-Measured on a 70k-token session: the keep-alive turn read 70,471 tokens from
-the cache, wrote 133, and produced 4 output tokens.
+```sh
+claude plugin marketplace add STRML/harness-cache-warmer
+claude plugin install harness-cache-warmer@harness-cache-warmer
+```
+
+Migrating from `cc-cache-warmer`: uninstall the old plugin first (`claude plugin uninstall cc-cache-warmer@cc-cache-warmer`).
+
+### Antigravity CLI (`agy`)
+
+Install as a native `agy` plugin:
+
+```sh
+agy plugin install https://github.com/STRML/harness-cache-warmer
+```
+
+Or link a local clone into `~/.gemini/config/plugins/harness-cache-warmer`:
+
+```sh
+git clone https://github.com/STRML/harness-cache-warmer.git
+mkdir -p ~/.gemini/config/plugins
+ln -s "$PWD/harness-cache-warmer" ~/.gemini/config/plugins/harness-cache-warmer
+```
+
+Migrating from `agy-auto-compact`: remove the `"auto-compact"` block from `~/.gemini/config/hooks.json` and delete `~/.local/bin/agy-auto-compact`.
+
+## Config
+
+Edit `~/.config/harness-cache-warmer/config.json` (or point `HARNESS_CACHE_WARMER_CONFIG` at another path). The config is re-read when each timer fires, so toggling `compact` vs `handoff` takes effect without restarting open sessions.
+
+```json
+{
+  "action": "handoff",
+  "claude": {
+    "pings": 3,
+    "min_tokens": 50000
+  },
+  "agy": {
+    "pings": 0,
+    "min_tokens": 200000,
+    "delay": 1800
+  }
+}
+```
+
+| Key | Default (`claude`) | Default (`agy`) | Meaning |
+|---|---|---|---|
+| `action` | `"compact"` | `"compact"` | End-of-cycle action: `"compact"` or `"handoff"`. |
+| `disabled` | `false` | `false` | Set `true` to disable without uninstalling. |
+| `pings` | `3` | `0` | Keep-alive pings before the end-of-cycle action. |
+| `min_tokens` | `50000` | `200000` | Minimum context size worth warming/compacting. |
+| `delay` | `null` (TTL - 5 min) | `1800` | Seconds to wait before firing. |
+
+Environment variables override the config file (useful for one-off sessions or tests):
+
+- `HARNESS_CACHE_WARMER_ACTION` (`compact` | `handoff`)
+- `HARNESS_CACHE_WARMER_PINGS`
+- `HARNESS_CACHE_WARMER_MIN_TOKENS`
+- `HARNESS_CACHE_WARMER_DELAY`
+- `HARNESS_CACHE_WARMER_DISABLED` (`1` | `0`)
+- `HARNESS_CACHE_WARMER_DATA` (state & `warmer.log` directory)
+- `HARNESS_CACHE_WARMER_CONFIG` (path to `config.json`)
+- `HARNESS_CACHE_WARMER_HC_HOLD` (seconds before dropping a held `hc send`, default `5`; `CC_CACHE_WARMER_HC_HOLD` also works)
+
+Legacy `CC_CACHE_WARMER_*` and `AGY_AUTO_COMPACT_*` environment variables still work as per-harness overrides.
 
 ## What it saves
 
-A keep-alive costs one cache read. The turn it saves costs a full 1h cache
-write. Prices below are Anthropic's API rates for a 180k-token context (close
-to the 181,533 tokens a live ping read in the session that tested this).
+A keep-alive costs one cache read. The turn it saves costs a full 1h cache write. Prices below are Anthropic's API rates for a 180k-token context:
 
 | | Claude Opus 5.5 | Claude Sonnet 5 |
 |---|---:|---:|
@@ -67,90 +114,43 @@ to the 181,533 tokens a live ping read in the session that tested this).
 | One keep-alive (read 180k, plus a short reply) | ~$0.04 | ~$0.04 |
 | Warm resume (read 180k) | $0.036 | $0.036 |
 
-What that means per idle gap on Opus 5.5:
-
-```
-you come back after...     without plugin   with plugin (3 pings, then compact)
-under 1 h                  $0.04            $0.04    cache still warm, no ping sent
-1 h to ~3 h 40 min         $1.44            ≤ $0.17  1-3 pings + warm resume
-never                      $0               ~$0.12   3 pings, plus one /compact turn
-after the compact          $1.44            summary-sized cold write
-```
-
-On Opus 5.5 a full warm-and-come-back cycle costs about a tenth of one cold
-resume, so the plugin pays for itself if you return to at least 1 idle session
-in 12 inside the warm window. On Sonnet 5 a read is a larger share of a write:
-the cycle costs about a fifth of a cold resume, and the bar is 1 in 6. On a subscription you pay in usage limits rather
-than dollars. The dollar figures show the ratios at API prices.
-
-## Prior art: oh-my-pi
-
-[oh-my-pi](https://github.com/can1357/oh-my-pi) (omp) has both halves of this
-built into the agent loop, which is where the idea came from. Claude Code
-exposes no hook that can send a request, so this plugin drives the terminal
-instead.
-
-| | oh-my-pi | cc-cache-warmer |
-|---|---|---|
-| **Cache warming** | Since 18.3.5. Shortly before a cache entry expires, the agent replays its last request and cuts it off at the first generated token. | Types a keep-alive prompt, which becomes a real turn. |
-| Transcript growth | None | One short user and assistant turn per ping |
-| When it warms | Only when the expected avoided-miss cost beats the refresh cost by $0.05. Stops as soon as a refresh misses. | Up to `CC_CACHE_WARMER_PINGS` times on contexts over `CC_CACHE_WARMER_MIN_TOKENS` |
-| TTLs covered | `providers.cacheWarming: idle` (the default) covers 5-minute entries only | 1h and 5m, read from the transcript |
-| **Idle compaction** | `compaction.idleEnabled` (default off). Compacts after `idleTimeoutSeconds` (300) idle when context exceeds `idleThresholdTokens` (200k). Does not auto-continue. | Types `/compact` after the last ping |
-| How the two combine | Independent settings | One sequence: warm N times, then compact |
-
-Sources: `packages/coding-agent/CHANGELOG.md` (18.3.5) and `docs/compaction.md`
-in the oh-my-pi repo.
-
-## Install
-
-```sh
-claude plugin marketplace add STRML/cc-cache-warmer
-claude plugin install cc-cache-warmer@cc-cache-warmer
-```
-
-Run Claude Code inside a cmux, herdr, herdr-core (hc) or tmux pane. Anywhere else, the plugin
-logs a skip and does nothing.
-
-## Settings
-
-Set these as environment variables before you start `claude`.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `CC_CACHE_WARMER_PINGS` | `3` | Keep-alive pings before `/compact`. |
-| `CC_CACHE_WARMER_MIN_TOKENS` | `50000` | Smaller contexts aren't worth warming. |
-| `CC_CACHE_WARMER_DELAY` | TTL - 5 min | Seconds to wait before each ping. For testing. |
-
 ## When it does nothing
 
-Each skip is logged to `warmer.log` in the plugin's data directory
-(`~/.claude/plugins/data/<plugin-id>/`).
+Each skip is logged to `warmer.log` in the plugin's data directory (`~/.claude/plugins/data/<plugin-id>/` on Claude Code, `$PLUGIN_DATA` or `~/.cache/harness-cache-warmer/` on `agy`).
 
 | Log line | Cause |
 |---|---|
-| `skip: no supported terminal` | Not inside cmux, herdr, herdr-core (hc) or tmux. |
-| `skip: no CLAUDE_PID` | Claude Code did not pass its pid to the hook. Update to v2.1.214 or later. |
-| `skip: claude exited` | The Claude Code process that armed the timer is gone, so a shell may own the pane. |
-| `skip: no cache info` | The transcript has no cache write. Non-Anthropic backends often report none. |
-| `skip: small context` | The context is below `CC_CACHE_WARMER_MIN_TOKENS`. |
-| `skip: session active` | A message or reply landed after the timer armed. Idle recaps and metadata records do not count. |
-| `skip: draft in input` | You left text in the input box. The plugin won't type over it. |
-| `skip: cannot read screen` | Reading the pane failed, or no input box is visible (for example, a permission prompt is open). |
-| `skip: done` | The session is compacted. The next message you send restarts the cycle. |
-| `abort: input changed` | The input box held more than the ping after typing it. Enter was not pressed. |
-| `quiet: none` | No notification for the ping's turn showed up within 10 s, so nothing was dismissed. |
+| `skip: no supported terminal` | Not inside cmux, herdr, hc or tmux. |
+| `skip: no CLAUDE_PID` / `skip: no agy pid` | Could not locate the owning harness process. |
+| `skip: claude exited` / `skip: agy exited` | The owning process exited before the timer fired. |
+| `skip: no cache info` | Claude transcript has no cache write. |
+| `skip: no transcript` | `agy` transcript file does not exist yet. |
+| `skip: small context` | Context is below `min_tokens`. |
+| `skip: session active` | A message, reply, or `CHECKPOINT` landed after the timer armed. |
+| `skip: agent busy` | Spinner detected immediately above the input box. |
+| `skip: draft in input` | Text is sitting in the input box. |
+| `skip: cannot read screen` | Pane read failed, tmux is in copy mode, or no prompt box is visible. |
+| `skip: handoff not armed` | Handoff turn ended without a fresh sentinel + non-empty handoff file on disk, so `/clear` was not sent. |
+| `skip: done` | End-of-cycle action already ran; your next message restarts the cycle. |
+| `abort: input changed, ping left unsent` | Input box held more than our text after typing; Enter was not pressed. |
+| `quiet: none` | No cmux notification showed up within 10 s. |
+
+## Syncing vendored handoff procedure
+
+`vendor/cc-clear-handoff/commands/clear-handoff.md` is vendored from [STRML/cc-clear-handoff](https://github.com/STRML/cc-clear-handoff) (pinned in `vendor/cc-clear-handoff/UPSTREAM`). To refresh it:
+
+```sh
+./scripts/sync-handoff.sh [path-to-cc-clear-handoff]
+```
 
 ## Tests
 
 ```sh
+python3 -m unittest discover -s tests -v
 ./tests/e2e.sh
 ```
 
-Each scenario matches one row of the failure matrix in
-[docs/PLAN.md](docs/PLAN.md). Fake `cmux`, `herdr` and `tmux` on `PATH` record every call. The
-results land in `tests/out/results.txt`. CI runs shellcheck and the suite on
-Linux and macOS on pushes to main and on every pull request.
+Unit tests cover config precedence, `agy` transcript/box/subagent/swarm parsing, and the dual-harness `SessionStart` loader (`hooks/handoff-load.py`). `tests/e2e.sh` runs one end-to-end scenario per failure-matrix row in [docs/PLAN.md](docs/PLAN.md) against fake `cmux`, `herdr`, `hc`, and `tmux` binaries.
 
 ## License
 

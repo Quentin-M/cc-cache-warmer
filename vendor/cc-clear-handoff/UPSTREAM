@@ -1,0 +1,5 @@
+repo: https://github.com/STRML/cc-clear-handoff
+commit: bc8d05d80851fffd983e52c7d9dc56f63b4122bf
+files:
+  - commands/clear-handoff.md
+sync: ./scripts/sync-handoff.sh [path-to-cc-clear-handoff]

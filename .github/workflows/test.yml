@@ -17,7 +17,8 @@ jobs:
       - name: Install shellcheck
         if: runner.os == 'macOS'
         run: brew install shellcheck
-      - run: shellcheck bin/cache-warmer tests/e2e.sh
+      - run: shellcheck bin/cache-warmer scripts/sync-handoff.sh tests/e2e.sh
+      - run: python3 -m unittest discover -s tests -v
       - run: ./tests/e2e.sh
       - uses: actions/upload-artifact@v7
         if: always()

@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Dual-harness SessionStart hook: atomically load a pending handoff into a fresh session.
+
+Works for both Claude Code and Antigravity (`agy`), sharing the sentinel directory
+`~/.claude/tmp/pending-handoffs/` with STRML/cc-clear-handoff.
+
+Because both plugins may be installed side by side, sentinel consumption uses an atomic
+same-filesystem rename (`os.rename`) before reading and removing the file so a handoff is
+injected at most once even when hooks run concurrently.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+TTL_SECONDS = 24 * 3600
+WORKTREE_PATH_RE = re.compile(r"/\.gemini/antigravity[^/]*/worktrees/")
+
+
+def pending_dir() -> str:
+    return os.path.expanduser("~/.claude/tmp/pending-handoffs")
+
+
+def has_directive(text: str) -> bool:
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    return (
+        len(lines) >= 3
+        and lines[0].startswith("# ")
+        and lines[1].startswith("**Resume this work.**")
+        and lines[2] == "## Directive"
+    )
+
+
+def encode(path: str) -> str:
+    return re.sub(r"[/.]", "-", path).strip("-")
+
+
+def read_sentinel(path: str) -> tuple[str, float]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip(), os.path.getmtime(path)
+    except OSError:
+        return "", 0.0
+
+
+def live_sentinels() -> list[tuple[float, str, str]]:
+    """Return every unexpired sentinel; remove expired ones on the way."""
+    pdir = pending_dir()
+    try:
+        names = [n for n in os.listdir(pdir) if n.endswith(".path")]
+    except OSError:
+        return []
+    live: list[tuple[float, str, str]] = []
+    now = time.time()
+    for name in names:
+        path = os.path.join(pdir, name)
+        handoff, armed_at = read_sentinel(path)
+        if not armed_at:
+            continue
+        if now - armed_at > TTL_SECONDS:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        live.append((armed_at, path, handoff))
+    return live
+
+
+def git_common_dir(path: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return os.path.realpath(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+
+
+def find_sentinel(cwd: str) -> str | None:
+    """Newest sentinel armed in cwd, or below it in the same git repo."""
+    pdir = pending_dir()
+    exact = os.path.join(pdir, f"{encode(cwd)}.path")
+    live = live_sentinels()
+    picks = [(armed_at, path) for armed_at, path, _ in live if path == exact]
+    below = [
+        (armed_at, path, handoff)
+        for armed_at, path, handoff in live
+        if path != exact and os.path.realpath(handoff).startswith(cwd.rstrip("/") + "/")
+    ]
+    repo = git_common_dir(cwd) if below else None
+    if repo:
+        picks += [
+            (armed_at, path)
+            for armed_at, path, handoff in below
+            if git_common_dir(os.path.dirname(handoff)) == repo
+        ]
+    return max(picks)[1] if picks else None
+
+
+def claim_sentinel(sentinel: str) -> tuple[str, float] | None:
+    """Atomically claim and delete the sentinel so concurrent hooks never double-load."""
+    claimed = f"{sentinel}.claiming.{os.getpid()}"
+    try:
+        os.rename(sentinel, claimed)
+    except OSError:
+        return None
+    try:
+        handoff_path, armed_at = read_sentinel(claimed)
+    finally:
+        try:
+            os.remove(claimed)
+        except OSError:
+            pass
+    if not handoff_path:
+        return None
+    return handoff_path, armed_at
+
+
+def _agy_brain_root_for(data: dict) -> str | None:
+    for key in ("transcriptPath", "transcript_path", "artifactDirectoryPath", "artifact_directory_path"):
+        val = data.get(key)
+        if isinstance(val, str) and "/brain/" in val:
+            prefix, _, _ = val.partition("/brain/")
+            root = os.path.join(prefix, "brain")
+            if os.path.isdir(root):
+                return root
+    home = os.path.expanduser("~")
+    for app_dir in ("antigravity-cli", "antigravity", "antigravity-ide"):
+        root = os.path.join(home, ".gemini", app_dir, "brain")
+        if os.path.isdir(root):
+            return root
+    return None
+
+
+def _agy_is_swarm_worker(data: dict) -> bool:
+    conv = data.get("conversationId") or data.get("conversation_id")
+    if not isinstance(conv, str) or not conv.strip():
+        return False
+    cid = conv.strip()
+    brain_root = _agy_brain_root_for(data)
+    if not brain_root:
+        return False
+    if os.path.isfile(os.path.join(brain_root, cid, ".system_generated", "swarm", "members.json")):
+        return False
+    try:
+        with os.scandir(brain_root) as it:
+            for entry in it:
+                if entry.name == cid or not entry.is_dir(follow_symlinks=False):
+                    continue
+                members_path = os.path.join(entry.path, ".system_generated", "swarm", "members.json")
+                if not os.path.isfile(members_path):
+                    continue
+                try:
+                    with open(members_path, encoding="utf-8", errors="replace") as f:
+                        roster = json.load(f)
+                except Exception:
+                    continue
+                members = roster.get("members") if isinstance(roster, dict) else None
+                if not isinstance(members, dict):
+                    continue
+                for info in members.values():
+                    if isinstance(info, dict) and info.get("conversation_id") == cid:
+                        return str(info.get("role") or "").lower() != "coordinator"
+    except OSError:
+        return False
+    return False
+
+
+def agy_is_subagent(data: dict) -> bool:
+    parent = data.get("parentConversationId") or data.get("parent_conversation_id")
+    if isinstance(parent, str) and parent.strip():
+        return True
+    root = data.get("rootConversationId") or data.get("root_conversation_id")
+    conv = data.get("conversationId") or data.get("conversation_id")
+    if isinstance(root, str) and root.strip() and isinstance(conv, str) and conv.strip():
+        if root.strip() != conv.strip():
+            return True
+    for p in [data.get("cwd")] + list(data.get("workspacePaths") or data.get("workspace_paths") or []):
+        if isinstance(p, str) and WORKTREE_PATH_RE.search(p):
+            return True
+    return _agy_is_swarm_worker(data)
+
+
+def detect_harness(explicit: str | None, data: dict) -> str:
+    if explicit in ("claude", "agy"):
+        return explicit
+    if "conversationId" in data or "conversation_id" in data or "hookEventName" in data:
+        return "agy"
+    return "claude"
+
+
+def empty_exit(harness: str) -> None:
+    if harness == "agy":
+        print("{}")
+    sys.exit(0)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    explicit: str | None = None
+    if len(args) >= 2 and args[0] == "--harness":
+        explicit = args[1]
+
+    try:
+        data = json.load(sys.stdin)
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        empty_exit(explicit or "claude")
+
+    harness = detect_harness(explicit, data)
+
+    if harness == "claude":
+        if data.get("source") not in ("clear", "startup"):
+            empty_exit(harness)
+        raw_cwd = data.get("cwd") or os.getcwd()
+    else:
+        if agy_is_subagent(data):
+            empty_exit(harness)
+        if "source" in data and data.get("source") not in ("clear", "startup", "", None):
+            empty_exit(harness)
+        ws = data.get("workspacePaths") or data.get("workspace_paths") or []
+        raw_cwd = data.get("cwd") or (ws[0] if isinstance(ws, list) and ws else "") or os.getcwd()
+
+    cwd = os.path.realpath(os.path.expanduser(str(raw_cwd)))
+    sentinel = find_sentinel(cwd)
+    if not sentinel:
+        empty_exit(harness)
+
+    claimed = claim_sentinel(sentinel)
+    if not claimed:
+        empty_exit(harness)
+    handoff_path, armed_at = claimed
+
+    if not os.path.isfile(handoff_path):
+        empty_exit(harness)
+
+    age = max(0.0, time.time() - armed_at)
+    age_str = f"{int(age // 3600)}h ago" if age >= 3600 else f"{int(age // 60)}m ago"
+
+    try:
+        with open(handoff_path, encoding="utf-8", errors="replace") as f:
+            handoff = f.read()
+    except OSError:
+        empty_exit(harness)
+
+    topic = ""
+    for line in handoff.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            topic = re.sub(r"(?i)^handoff\s*[-—:]\s*", "", stripped[2:].strip()).strip()
+            break
+
+    topic_suffix = f": {topic}" if topic else ""
+    banner = (
+        f"📋 Handoff loaded ({age_str}){topic_suffix}. "
+        f"Say 'resume' to pick up where you left off.\n   {handoff_path}"
+    )
+    recap_line = (
+        f"open with a one-line recap naming what we were working on"
+        f'{f" ({topic})" if topic else ""} so the user has their bearings, then '
+    )
+    directive = has_directive(handoff)
+    first_move = (
+        "carry out its ## Directive first (the user's own instruction for this "
+        "session), then continue from its Next steps"
+        if directive
+        else "immediately continue from the handoff's Next steps"
+    )
+    context = (
+        f"A handoff (armed {age_str}) was pending for this directory and "
+        "has been auto-loaded below. On the user's next message — even a bare "
+        f"'resume'/'go' — {recap_line}{first_move}: act on them, don't re-summarize "
+        "the whole handoff back. Read any "
+        "referenced files before acting. Subagents the handoff marks running may "
+        "still be alive under the same IDs; check their output locations before "
+        "redoing their work."
+        f"\n\n--- HANDOFF ({handoff_path}) ---\n{handoff}"
+    )
+
+    if harness == "claude":
+        print(
+            json.dumps(
+                {
+                    "systemMessage": banner,
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": context,
+                    },
+                }
+            )
+        )
+    else:
+        user_md = (
+            f"**Handoff loaded ({age_str}){topic_suffix}.** "
+            f"Say `resume` to pick up where you left off.\n\n`{handoff_path}`"
+        )
+        print(
+            json.dumps(
+                {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": context,
+                                "metadata": {"user_markdown": user_md},
+                            }
+                        }
+                    ]
+                }
+            )
+        )
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

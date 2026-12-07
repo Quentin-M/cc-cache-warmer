@@ -1,11 +1,12 @@
 {
-  "name": "cc-cache-warmer",
+  "name": "harness-cache-warmer",
+  "description": "Idle prompt-cache warmer and compact/handoff manager for Claude Code and Antigravity (agy).",
   "owner": { "name": "Samuel Reed" },
   "plugins": [
     {
-      "name": "cc-cache-warmer",
+      "name": "harness-cache-warmer",
       "source": "./",
-      "description": "Keeps an idle session's prompt cache warm, then compacts it. Requires cmux, herdr, herdr-core (hc) or tmux."
+      "description": "Keeps an idle Claude Code or Antigravity (agy) session's prompt cache warm, then compacts or hands off and clears it. Requires cmux, herdr, herdr-core (hc) or tmux."
     }
   ]
 }
