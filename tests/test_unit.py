@@ -479,6 +479,31 @@ class DeliverConcurrencyTest(unittest.TestCase):
         status = hcw.hc_submit("claude", "S-sigterm0", "pane-1", "ping")
         self.assertEqual(status, "held")
 
+        # Also verify external SIGTERM to hc_submit while hc traps SIGTERM and exits 0.
+        os.environ["HARNESS_CACHE_WARMER_HC_HOLD"] = "10"
+        real_kill = self.kill_patcher.temp_original
+        sent = False
+        orig_sleep = hcw.time.sleep
+
+        def trigger_sigterm(secs):
+            nonlocal sent
+            if not sent:
+                sent = True
+                real_kill(os.getpid(), signal.SIGTERM)
+            orig_sleep(secs)
+
+        with mock.patch.object(hcw.time, "sleep", side_effect=trigger_sigterm):
+            status2 = hcw.hc_submit("claude", "S-sigterm0-ext", "pane-1", "ping")
+        self.assertEqual(status2, "cancelled")
+
+    def test_kill_timers_still_signals_workers_if_gen_write_fails(self):
+        sdir, _ = self._arm_sdir("S-gen-fail", pings=0)
+        with mock.patch.object(hcw, "bump_gen", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                hcw.kill_timers(sdir)
+        self.assertFalse((sdir / f"timer.{os.getpid()}").exists())
+        self.kill_mock.assert_called_with(os.getpid(), signal.SIGTERM)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -824,21 +824,20 @@ def _terminate_proc(proc: subprocess.Popen) -> int | None:
 def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
     """Run `hc send` in its own process group, killing it on SIGTERM or past HC_HOLD.
 
+    The SIGTERM handler only sets `term_received`; `_terminate_proc` is invoked solely
+    from the main control flow after verifying the process group has not already exited,
+    so a held `hc` that traps SIGTERM and exits 0 is never reported as `"ok"`.
     Returns "ok", "cancelled", "held", or "error".
     """
     proc: subprocess.Popen | None = None
     term_received = False
-    signaled_by_us = False
 
     def _pgroup_done(p: subprocess.Popen) -> bool:
         return p.poll() is not None and not _pgroup_alive(p.pid)
 
     def _on_term(_signum: int, _frame: Any) -> None:
-        nonlocal term_received, signaled_by_us
+        nonlocal term_received
         term_received = True
-        if proc is not None and not _pgroup_done(proc):
-            signaled_by_us = True
-            _terminate_proc(proc)
 
     # Install SIGTERM handler BEFORE spawning so a cancellation during startup never orphans hc.
     prev_handler = signal.signal(signal.SIGTERM, _on_term)
@@ -857,36 +856,29 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
             log_line(harness, sid, "error: send failed")
             return "error"
 
-        if term_received:
-            already_ok = (not signaled_by_us) and _pgroup_done(proc) and (proc.returncode == 0)
-            if not already_ok:
-                signaled_by_us = True
-                _terminate_proc(proc)
-            return "ok" if already_ok else "cancelled"
-
         deadline = time.monotonic() + hc_hold_seconds()
-        while (not _pgroup_done(proc)) and not term_received:
+        while not term_received:
+            if _pgroup_done(proc):
+                if proc.returncode != 0:
+                    log_line(harness, sid, "error: send failed")
+                    return "error"
+                return "ok"
             if time.monotonic() >= deadline:
-                already_ok = (not signaled_by_us) and _pgroup_done(proc) and (proc.returncode == 0)
-                if already_ok:
+                if _pgroup_done(proc):
+                    if proc.returncode != 0:
+                        log_line(harness, sid, "error: send failed")
+                        return "error"
                     return "ok"
-                signaled_by_us = True
                 _terminate_proc(proc)
                 log_line(harness, sid, "abort: hc send held, ping left unsent")
                 return "held"
             time.sleep(0.05)
 
-        if term_received:
-            already_ok = (not signaled_by_us) and _pgroup_done(proc) and (proc.returncode == 0)
-            if not already_ok:
-                signaled_by_us = True
-                _terminate_proc(proc)
-            return "ok" if already_ok else "cancelled"
-
-        if proc.returncode != 0:
-            log_line(harness, sid, "error: send failed")
-            return "error"
-        return "ok"
+        # term_received is True; we have not signaled proc yet.
+        if _pgroup_done(proc):
+            return "ok" if proc.returncode == 0 else "cancelled"
+        _terminate_proc(proc)
+        return "cancelled"
     finally:
         signal.signal(signal.SIGTERM, prev_handler)
 
@@ -1045,8 +1037,12 @@ def bump_gen(sdir: Path) -> str:
 
 
 def kill_timers(sdir: Path) -> None:
-    """Bump generation and cancel any live timer workers (must be called under session_lock)."""
-    bump_gen(sdir)
+    """Advance generation and cancel any live timer workers (must be called under session_lock)."""
+    gen_err: OSError | None = None
+    try:
+        bump_gen(sdir)
+    except OSError as exc:
+        gen_err = exc
     try:
         for f in sdir.glob("timer.*"):
             pid_str = f.name.split(".", 1)[1]
@@ -1060,6 +1056,8 @@ def kill_timers(sdir: Path) -> None:
                     pass
     except OSError:
         pass
+    if gen_err is not None:
+        raise gen_err
 
 
 def read_int_file(path: Path, default: int = 0) -> int:
