@@ -11,9 +11,10 @@ cache expires, so the next turn reads the cache instead of rewriting it. After
 a few pings it compacts the session and stops, so a session you never come
 back to leaves a small summary to rewrite instead of the full context.
 
-> **Requires [cmux](https://github.com/manaflow-ai/cmux), [herdr](https://herdr.dev)
-> or tmux 3.2+.** A hook can't submit a prompt to Claude Code, so the plugin
-> types into the session's own pane. `TERM_PROGRAM` picks the innermost one:
+> **Requires [cmux](https://github.com/manaflow-ai/cmux), [herdr](https://herdr.dev),
+> herdr-core (`hc`) or tmux 3.2+.** A hook can't submit a prompt to Claude Code, so the plugin
+> types into the session's own pane. `TERM_PROGRAM` picks the innermost one, and
+> `HC_TERMINAL_ID` picks hc, which sets none.
 > Claude Code in tmux inside herdr gets tmux. iTerm2 and other terminals aren't
 > supported yet. PRs welcome. Claude Code must pass `CLAUDE_PID` to hooks
 > (v2.1.214 or later).
@@ -108,7 +109,7 @@ claude plugin marketplace add STRML/cc-cache-warmer
 claude plugin install cc-cache-warmer@cc-cache-warmer
 ```
 
-Run Claude Code inside a cmux, herdr or tmux pane. Anywhere else, the plugin
+Run Claude Code inside a cmux, herdr, herdr-core (hc) or tmux pane. Anywhere else, the plugin
 logs a skip and does nothing.
 
 ## Settings
@@ -128,7 +129,7 @@ Each skip is logged to `warmer.log` in the plugin's data directory
 
 | Log line | Cause |
 |---|---|
-| `skip: no supported terminal` | Not inside cmux, herdr or tmux. |
+| `skip: no supported terminal` | Not inside cmux, herdr, herdr-core (hc) or tmux. |
 | `skip: no CLAUDE_PID` | Claude Code did not pass its pid to the hook. Update to v2.1.214 or later. |
 | `skip: claude exited` | The Claude Code process that armed the timer is gone, so a shell may own the pane. |
 | `skip: no cache info` | The transcript has no cache write. Non-Anthropic backends often report none. |

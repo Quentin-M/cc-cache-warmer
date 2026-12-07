@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Keep an idle Claude Code session's prompt cache warm, then compact it.
 # Hook entry points: Stop, UserPromptSubmit, SessionEnd. `timer` and `quiet` run detached.
-# Types into the session's own cmux, herdr or tmux pane.
+# Types into the session's own cmux, herdr, herdr-core (hc) or tmux pane.
 # Flow and failure matrix: docs/PLAN.md.
 set -uo pipefail
 
@@ -70,11 +70,12 @@ box_is() {
 
 # The terminal that owns this pane. TERM_PROGRAM names the innermost multiplexer;
 # pane variables of outer ones leak inward (tmux started in herdr keeps HERDR_PANE_ID).
+# herdr-core sets no TERM_PROGRAM, so its HC_TERMINAL_ID outranks a leaked CMUX_SURFACE_ID.
 detect_terminal() {
   case ${TERM_PROGRAM:-} in
     tmux) MUX=tmux PANE=${TMUX_PANE:-} ;;
     herdr) MUX=herdr PANE=${HERDR_PANE_ID:-} ;;
-    *) MUX=cmux PANE=${CMUX_SURFACE_ID:-} ;;
+    *) if [ -n "${HC_TERMINAL_ID:-}" ]; then MUX=hc PANE=$HC_TERMINAL_ID; else MUX=cmux PANE=${CMUX_SURFACE_ID:-}; fi ;;
   esac
   [ -n "$PANE" ]
 }
@@ -87,6 +88,7 @@ read_screen() {
     cmux) cmux read-screen --surface "$PANE" --lines 30 ;;
     herdr) herdr pane read "$PANE" --source detection ;;
     tmux) [ "$(tmux display-message -p -t "$PANE" '#{pane_in_mode}')" = 0 ] && tmux capture-pane -p -t "$PANE" ;;
+    hc) hc read "$PANE" ;;
   esac
 }
 
@@ -232,8 +234,25 @@ send() {
   [ "$n" -gt "$PINGS" ] && text=/compact
   printf '%s' "$text" >"$DIR/pending"
   date -u +%FT%TZ >"$DIR/sent_at"
-  type_text "$text" || { log "error: send failed"; exit 0; }
-  session_idle || { rm -f "$DIR/pending" "$DIR/sent_at"; exit 0; }
+  # hc pastes and submits in one call and holds it while a person's draft is unfinished,
+  # so there is no typed-but-unsent state to read back. A send from the terminal itself
+  # arrives bare; one from another terminal would be wrapped in <hc from=...>.
+  if [ "$MUX" = hc ]; then
+    session_idle || { rm -f "$DIR/pending" "$DIR/sent_at"; exit 0; }
+    hc send "$PANE" "$text" >/dev/null || { rm -f "$DIR/pending" "$DIR/sent_at"; log "error: send failed"; exit 0; }
+  else
+    type_text "$text" || { log "error: send failed"; exit 0; }
+    session_idle || { rm -f "$DIR/pending" "$DIR/sent_at"; exit 0; }
+    submit_typed
+  fi
+  echo "$n" >"$DIR/pings"
+  local what="warm $n/$PINGS"
+  [ "$text" = /compact ] && what=compact
+  log "$what"
+}
+
+# Called from send, whose $text it reads.
+submit_typed() {
   # Enter submits the whole box, so press it only while the box holds our text alone.
   # Nothing but this read may sit between the match and Enter.
   local _ ok=''
@@ -247,10 +266,6 @@ send() {
     exit 0
   fi
   press_enter || { log "error: send failed"; exit 0; }
-  echo "$n" >"$DIR/pings"
-  local what="warm $n/$PINGS"
-  [ "$text" = /compact ] && what=compact
-  log "$what"
 }
 
 main() {

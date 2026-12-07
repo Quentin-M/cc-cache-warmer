@@ -1,7 +1,7 @@
 # Plan: cc-cache-warmer
 
 Keep an idle Claude Code session's prompt cache warm for a few TTL cycles, then
-compact it. Requires cmux, herdr or tmux: the plugin types into the session's own pane.
+compact it. Requires cmux, herdr, herdr-core (hc) or tmux: the plugin types into the session's own pane.
 
 ## Flow
 
@@ -30,6 +30,7 @@ Each warm prompt ends a turn, so its Stop hook re-arms the next cycle.
 - Context below `CC_CACHE_WARMER_MIN_TOKENS` (default 50000) is not worth
   warming. A cold rewrite of a small context is cheap.
 - `TERM_PROGRAM` names the innermost multiplexer (`tmux`, `herdr`), else
+  `HC_TERMINAL_ID` means herdr-core (it sets no `TERM_PROGRAM`), else
   `CMUX_SURFACE_ID` means cmux. Pane variables of outer multiplexers leak
   inward, so they never decide alone.
 - The timer carries Claude Code's pid and start time from the Stop hook. If
@@ -56,7 +57,7 @@ Each warm prompt ends a turn, so its Stop hook re-arms the next cycle.
 |---|---|---|---|---|
 | 1 | Stop, cmux pane, 1h cache, big context | arms timer at 3300 s | spawn blocks the hook | log `armed delay=3300`; hook exits 0 fast |
 | 2 | Stop, 5m cache | arms timer at 240 s | wrong TTL picked | log `armed delay=240` |
-| 3 | Stop, not in cmux, herdr or tmux | nothing | | log `skip: no supported terminal` |
+| 3 | Stop, not in cmux, herdr, herdr-core (hc) or tmux | nothing | | log `skip: no supported terminal` |
 | 4 | Stop, no cache fields in transcript | nothing | | log `skip: no cache info` |
 | 5 | Stop, context < min tokens | nothing | | log `skip: small context` |
 | 6 | Stop twice (re-arm) | kills first timer, arms second | two timers both fire | exactly one send |
@@ -94,3 +95,6 @@ Each warm prompt ends a turn, so its Stop hook re-arms the next cycle.
 | 38 | a narrow pane wraps the ping at spaces, over indented lines | each line is the next piece of the ping, one dropped space per break | a wrapped ping never sends | log `warm 1/3` |
 | 39 | you type a space beside one the ping already has | compared exactly, so the doubled space mismatches | Enter submits the changed text | log `abort: input changed` |
 | 40 | a narrow pane splits a word of the ping across lines | a break needs no space, so the box matches | a ping wrapped mid-word never sends | log `warm 1/3` |
+| 41 | herdr-core (hc) terminal | reads with `hc read`, then `hc send` pastes and submits in one call, with no read-back | `skip: no supported terminal` on every Stop | log `warm 1/3` |
+| 42 | hc inside cmux | types into hc | keys land in the cmux surface | no cmux call |
+| 43 | hc terminal, draft in the box | nothing | `hc send` waits on the draft, then submits the ping after your prompt | log `skip: draft in input` |

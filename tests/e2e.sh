@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2317,SC2329,SC2016 # helpers run indirectly through check "$@" (older shellcheck calls it SC2317); eval conditions expand when checked
 # E2E tests for bin/cache-warmer. One scenario per failure-matrix row in docs/PLAN.md.
-# Fake cmux, herdr and tmux on PATH record every call. Artifact: tests/out/results.txt.
+# Fake cmux, herdr, hc and tmux on PATH record every call. Artifact: tests/out/results.txt.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,7 +15,7 @@ SLEEP=2 # CC_CACHE_WARMER_DELAY used by every armed timer
 FLUSH=2 # the timer waits this long for the transcript before reading it
 SETTLE=1 # the timer reads the input box twice, this far apart
 
-# Fake cmux, herdr and tmux: one script under three names. It draws Claude
+# Fake cmux, herdr, hc and tmux: one script under four names. It draws Claude
 # Code's input box from $FAKE_BOX. Typed text lands in the box, Enter clears it.
 # cmux calls are logged bare, herdr and tmux calls with the tool name in front.
 FAKE="$OUT/fake-terminal"
@@ -35,6 +35,10 @@ case $name in
       read) op=read; [ "$4 $5" = "--source detection" ] || FAKE_SCREEN_FAIL=1 ;; # visible follows the scrollback viewport
       send-text) op=type text=$4 ;;
       send-keys) op=enter ;;
+    esac ;;
+  hc) case $1 in
+      read) op=read ;;
+      send) op=send text=$3 ;; # paste and Enter in one call
     esac ;;
   tmux) case $1:$4 in
       display-message:*) echo "${FAKE_TMUX_MODE:-0}"; exit 0 ;;
@@ -64,6 +68,7 @@ case $op in
     [ -n "${FAKE_USER_SPACE:-}" ] && text="${text:0:FAKE_USER_SPACE} ${text:FAKE_USER_SPACE}"
     printf '%s%s' "$text" "${FAKE_USER_TYPES:-}" >>"$FAKE_BOX" ;;
   enter) : >"$FAKE_BOX" ;;
+  send) : >"$FAKE_BOX" ;;
 esac
 [ "$name" = cmux ] && name= || name="$name "
 printf '%s%s\n' "$name" "$*" >>"$FAKE_LOG"
@@ -80,7 +85,7 @@ setup() {
   mkdir -p "$T/bin" "$T/data"
   export CLAUDE_PLUGIN_DATA="$T/data"
   export FAKE_LOG="$T/calls.log" FAKE_BOX="$T/box.txt" FAKE_READS="$T/reads"
-  unset TERM_PROGRAM TMUX TMUX_PANE HERDR_ENV HERDR_PANE_ID
+  unset TERM_PROGRAM TMUX TMUX_PANE HERDR_ENV HERDR_PANE_ID HC_TERMINAL_ID
   export CMUX_SURFACE_ID="SURF-1"
   export CC_CACHE_WARMER_DELAY=$SLEEP
   unset CC_CACHE_WARMER_PINGS CC_CACHE_WARMER_MIN_TOKENS FAKE_SCREEN_FAIL FAKE_TYPE_ON_READ FAKE_USER_TYPES FAKE_TMUX_MODE FAKE_USER_SPACE FAKE_WRAP
@@ -88,7 +93,7 @@ setup() {
   : >"$FAKE_LOG"
   : >"$FAKE_BOX"
   echo '[]' >"$FAKE_NOTES"
-  for t in cmux herdr tmux; do ln -sf "$FAKE" "$T/bin/$t"; done
+  for t in cmux herdr hc tmux; do ln -sf "$FAKE" "$T/bin/$t"; done
   export PATH="$T/bin:$BASE_PATH"
   sleep 600 &
   CLAUDE_PID=$!
@@ -113,8 +118,8 @@ hook() { # hook EVENT [PROMPT]
     "$WARMER" "$1"
 }
 log() { cat "$CLAUDE_PLUGIN_DATA/warmer.log" 2>/dev/null; }
-sends() { grep -cE '^(send|herdr pane send-text|tmux send-keys -t [^ ]+ -l) ' "$FAKE_LOG" || true; }
-enters() { grep -cE '^(send-key|herdr pane send-keys|tmux send-keys -t [^ ]+ Enter)' "$FAKE_LOG" || true; }
+sends() { grep -cE '^(send|herdr pane send-text|hc send|tmux send-keys -t [^ ]+ -l) ' "$FAKE_LOG" || true; }
+enters() { grep -cE '^(send-key|herdr pane send-keys|hc send|tmux send-keys -t [^ ]+ Enter)' "$FAKE_LOG" || true; }
 wait_arm() { sleep $((FLUSH + 1)); }
 wait_fire() { sleep $((FLUSH + SLEEP + SETTLE + 2)); }
 
@@ -316,6 +321,16 @@ check 29 "tmux inside herdr inside cmux types into tmux" eval "[ \"\$(sends)\" -
 
 setup r30; transcript 1h 200000; export TERM_PROGRAM=herdr HERDR_PANE_ID=w0:p1; hook Stop; wait_fire
 check 30 "herdr inside cmux types into herdr" eval "[ \"\$(sends)\" -eq 1 ] && ! grep -q '^send ' '$FAKE_LOG'"
+
+# Rows 41-43: herdr-core sets no TERM_PROGRAM; its terminal id picks it, even inside cmux.
+setup r41; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7; hook Stop; wait_fire
+check 41 "hc terminal, pasted and submitted in one call" eval "grep -q '^hc send t7 .*cache-warmer' '$FAKE_LOG' && [ \"\$(sends)\" -eq 1 ] && has_log 'warm 1/3'"
+
+setup r42; transcript 1h 200000; export HC_TERMINAL_ID=t7; hook Stop; wait_fire
+check 42 "hc inside cmux types into hc" eval "[ \"\$(sends)\" -eq 1 ] && ! grep -qE '^(send|read-screen) ' '$FAKE_LOG'"
+
+setup r43; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7; printf draft >"$FAKE_BOX"; hook Stop; wait_fire
+check 43 "hc terminal with a draft is left alone" eval 'no_sends && has_log "skip: draft in input"'
 
 # Row 31: the log rotates instead of growing forever.
 setup r31; head -c 1100000 /dev/zero | tr '\0' x >"$CLAUDE_PLUGIN_DATA/warmer.log"; unset CMUX_SURFACE_ID; hook Stop
